@@ -1,0 +1,14 @@
+# Downloaded inputs (python -m tools.fetch_inputs) and build output
+/deps/
+/build/
+
+# Python
+__pycache__/
+*.pyc
+/.venv/
+
+# Editors and OS
+.vscode/
+.idea/
+Thumbs.db
+.DS_Store
