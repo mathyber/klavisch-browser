@@ -15,6 +15,7 @@ soft key - address; right soft key - back; * - reload; # - start page. The
 address and field editor uses multi-tap. */
 #include "go1.h"
 #include "bearssl.h"
+#include "image.h"
 
 typedef go1_u32 u32;
 typedef unsigned short u16;
@@ -194,7 +195,7 @@ static void stir_time(void) { u32 t[2] = {api->ms(), api->clock()}; stir(t, size
 
 typedef struct { u32 start; u16 length, x, link; u8 font; u8 color; } Run;  /* link: index+1, 0 none */
 typedef struct { u32 run, y; u16 count, height; } Line;
-typedef struct { u32 href, line; u16 field; } Link;  /* field: index+1 for a form field */
+typedef struct { u32 href, line; u16 field, image; } Link;  /* field: index+1 for a form field; image: index+1 of a picture to load */
 
 static u16 text[TEXT_MAX];
 static Run runs[RUN_MAX];
@@ -204,6 +205,14 @@ static char hrefs[HREF_MAX];
 static u32 text_len, run_count, line_count, link_count, href_len, page_height, truncated;
 static u16 page_title[48];
 static u32 title_len;
+
+/* Pictures of the page (see the images section): loaded only on request (OK on a
+   placeholder, or key 9 for all), then drawn below the line of their placeholder. */
+#define IMAGE_MAX 64
+enum { I_NONE, I_LOADING, I_SHOWN, I_FAILED };
+typedef struct { u32 src, line, y; u16 *pixels; u16 width, height; u8 state; } Image;  /* src: offset in hrefs */
+static Image images[IMAGE_MAX];
+static u32 image_count;
 
 /* forms (see the forms section) */
 #define FORM_MAX 24
@@ -236,6 +245,8 @@ static void page_reset(void) {
     word_len = word_width = 0;
     page_title[0] = 0;
     forms_reset();
+    for (u32 i = 0; i < image_count; i++) if (images[i].pixels) api->free(images[i].pixels);
+    image_count = 0;
 }
 
 static void open_line(void) {
@@ -477,6 +488,7 @@ static void put_utf8(char *out, u32 *n, u32 capacity, u32 c);
 static u32 hide_top;  /* inside a skipped element (see element_hidden) */
 
 static void text_char(u32 c) {
+    if (c >= 0x300 && c < 0x370) return;  /* combining marks (Wikipedia's stress marks): not in the fonts, drawn as '?' */
     if (in_title) { title_char(c); return; }
     if (hide_top) return;
     if (in_select) {  /* option labels are not page text */
@@ -563,6 +575,7 @@ static void show_field(u32 field, const char *label, u32 chars) {
     links[link_count].href = 0;
     links[link_count].line = line_count ? line_count-1 : 0;
     links[link_count].field = (u16)field;
+    links[link_count].image = 0;
     style_link = ++link_count;
     style_color = 1;
     if (label) {
@@ -645,6 +658,7 @@ static void form_tag(const char *name, int closing) {
         links[link_count].href = 0;
         links[link_count].line = line_count ? line_count-1 : 0;
         links[link_count].field = (u16)field;
+        links[link_count].image = 0;
         style_link = ++link_count;
         style_color = 1;
         return;
@@ -983,6 +997,78 @@ static char js_redirect[600];   /* a script's literal redirect, followed when th
 static char script_text[2048];  /* a short inline script, for js_url */
 static u32 script_len, script_long;
 
+/* ---------- <img>: which address, and whether at all ---------- */
+
+static u32 html_number(const char *s) {
+    u32 v = 0;
+    while (*s == ' ') s++;
+    while (*s >= '0' && *s <= '9' && v < 100000) v = v*10+(u32)(*s++-'0');
+    return v;
+}
+
+static int image_tiny(void) {
+    char v[16];
+    u32 w = attribute(tag, "width", v, sizeof(v)) ? html_number(v) : 0;
+    u32 h = attribute(tag, "height", v, sizeof(v)) ? html_number(v) : 0;
+    return (w && w < 24) || (h && h < 24);
+}
+
+static int usable_image_address(const char *s) {
+    if (!s[0] || starts(s, "data:") || starts(s, "javascript:")) return 0;
+    u32 n = 0;
+    while (s[n] && s[n] != '?' && s[n] != '#') n++;
+    return !(n >= 4 && starts(s+n-4, ".svg"));  /* SVG is not drawn */
+}
+
+/* From a srcset: the smallest picture at least as wide as the screen, else the
+   largest; with density descriptors (1x, 2x) the lowest. */
+static int pick_srcset(const char *set, char *out, u32 capacity) {
+    u32 best = 0, best_w = 0, best_x = 0, found = 0;
+    const char *best_url = 0;
+    for (const char *p = set; *p;) {
+        while (*p == ' ' || *p == ',' || *p == '\n' || *p == '\t') p++;
+        if (!*p) break;
+        const char *u = p;
+        while (*p && *p != ' ' && *p != '\n' && *p != '\t') p++;
+        const char *u_end = p;
+        int separated = 0;
+        while (u_end > u && u_end[-1] == ',') { u_end--; separated = 1; }
+        u32 w = 0, x = 100;
+        if (!separated) {
+            while (*p == ' ') p++;
+            u32 v = 0, frac = 0, digits = 0;
+            while (*p >= '0' && *p <= '9') v = v*10+(u32)(*p++-'0');
+            if (*p == '.') { p++; while (*p >= '0' && *p <= '9') { if (digits++ < 2) frac = frac*10+(u32)(*p-'0'); p++; } }
+            if (*p == 'w') w = v;
+            else if (*p == 'x') x = v*100+(digits == 1 ? frac*10 : frac);
+            while (*p && *p != ',') p++;
+        }
+        u32 n = (u32)(u_end-u);
+        if (!n || n+1 > capacity) continue;
+        char candidate[8];
+        copy(candidate, u, n+1 < sizeof(candidate) ? n+1 : sizeof(candidate));
+        if (starts(candidate, "data:")) continue;
+        int better;
+        if (!found) better = 1;
+        else if (w && best_w) better = best_w < WIDTH ? w > best_w : (w >= WIDTH && w < best_w);
+        else better = x < best_x;
+        if (better) { best_url = u; best = n; best_w = w; best_x = x; found = 1; }
+    }
+    if (!found) return 0;
+    memcpy(out, best_url, best);
+    out[best] = 0;
+    return usable_image_address(out);
+}
+
+static int image_source(char *src, u32 capacity) {
+    static char set[600];
+    if ((attribute(tag, "data-srcset", set, sizeof(set)) || attribute(tag, "srcset", set, sizeof(set))) &&
+        pick_srcset(set, src, capacity)) return 1;
+    if (attribute(tag, "data-src", src, capacity) && usable_image_address(src)) return 1;
+    if (attribute(tag, "data-original", src, capacity) && usable_image_address(src)) return 1;
+    return attribute(tag, "src", src, capacity) && usable_image_address(src);
+}
+
 /* A link around the text that follows, up to </a> (or </button>). */
 static void add_link(const char *href) {
     u32 len = (u32)strlen(href);
@@ -991,6 +1077,7 @@ static void add_link(const char *href) {
     links[link_count].href = href_len;
     links[link_count].line = line_count ? line_count-1 : 0;
     links[link_count].field = 0;
+    links[link_count].image = 0;
     href_len += len+1;
     style_link = ++link_count;
     style_color = 1;
@@ -1129,18 +1216,46 @@ static void handle_tag(void) {
         return;
     }
     if (tag_is(name, "img") && !closing) {
-        char alt[80];
-        if (attribute(tag, "alt", alt, sizeof(alt)) && alt[0]) {
-            u32 saved = style_color;
+        char alt[80], src[600];
+        int has_alt = attribute(tag, "alt", alt, sizeof(alt));
+        if (!has_alt) alt[0] = 0;
+        u32 image = 0;
+        /* alt="" marks a decorative picture; width or height under 24 an icon, a spacer, a counter */
+        if (!(has_alt && !alt[0]) && image_source(src, sizeof(src)) && !image_tiny() && image_count < IMAGE_MAX) {
+            u32 len = (u32)strlen(src);
+            if (href_len+len+1 <= HREF_MAX) {
+                memcpy(hrefs+href_len, src, len+1);
+                Image *img = &images[image_count];
+                memset(img, 0, sizeof(*img));
+                img->src = href_len;
+                href_len += len+1;
+                image = ++image_count;
+            }
+        }
+        const char *label = alt[0] ? alt : image ? "картинка" : 0;
+        if (label) {
+            u32 saved = style_color, own_link = 0;
+            flush_word();
+            if (image && !style_link && link_count < LINK_MAX) {  /* outside a link: the placeholder loads it */
+                links[link_count].href = images[image-1].src;
+                links[link_count].line = line_count ? line_count-1 : 0;
+                links[link_count].field = 0;
+                links[link_count].image = (u16)image;
+                style_link = ++link_count;
+                own_link = 1;
+            }
             if (!style_link) style_color = 3;
+            else if (own_link) style_color = 1;
             u16 wide[80];
-            u32 n = widen_utf8(wide, alt, 80);
+            u32 n = widen_utf8(wide, label, 80);
             emit_char('[');
             for (u32 k = 0; k < n; k++) emit_char(wide[k]);
             emit_char(']');
             flush_word();
+            if (own_link) style_link = 0;
             style_color = saved;
         }
+        if (image) images[image-1].line = line_count ? line_count-1 : 0;
         return;
     }
 }
@@ -1409,149 +1524,28 @@ static void cookie_header(char *out, u32 *n, u32 capacity) {
 #define GZ_IN (64*1024)
 static u8 *gz_in, *gz_window;   /* from the heap when the browser opens; 0: compression not asked for */
 static u32 gz_len, gz_overflow, encoding;  /* encoding: 0 identity, 1 gzip, 2 deflate */
-static u32 in_pos, bit_buffer, bit_count, out_count, inflate_error;
-
+/* Compressed bytes to the page, from inflate_stream (src/image.c). */
 static void body_byte(u32 b);
-static u32 bits(u32 need) {
-    while (bit_count < need) {
-        if (in_pos >= gz_len) { inflate_error = 1; return 0; }
-        bit_buffer |= (u32)gz_in[in_pos++] << bit_count;
-        bit_count += 8;
-    }
-    u32 v = bit_buffer & ((1u << need)-1);
-    bit_buffer >>= need;
-    bit_count -= need;
-    return v;
-}
-
-static void out_byte(u32 b) {
-    gz_window[out_count++ & 32767] = (u8)b;
-    if (!truncated) body_byte(b);
-}
-
-typedef struct { u16 count[16], symbol[320]; } Huffman;
-
-static int huffman(Huffman *h, const u8 *lengths, u32 n) {
-    u16 offs[16];
-    for (u32 i = 0; i < 16; i++) h->count[i] = 0;
-    for (u32 i = 0; i < n; i++) h->count[lengths[i]]++;
-    if (h->count[0] == n) return 0;
-    int left = 1;
-    for (u32 i = 1; i < 16; i++) { left <<= 1; left -= h->count[i]; if (left < 0) return -1; }
-    offs[1] = 0;
-    for (u32 i = 1; i < 15; i++) offs[i+1] = (u16)(offs[i]+h->count[i]);
-    for (u32 i = 0; i < n; i++) if (lengths[i]) h->symbol[offs[lengths[i]]++] = (u16)i;
-    return left;
-}
-
-static int decode(const Huffman *h) {
-    int code = 0, first = 0, index = 0;
-    for (u32 len = 1; len < 16; len++) {
-        code |= (int)bits(1);
-        int count = h->count[len];
-        if (code-count < first) return h->symbol[index+(code-first)];
-        index += count; first += count;
-        first <<= 1; code <<= 1;
-        if (inflate_error) return -1;
-    }
-    return -1;
-}
-
-static const u16 length_base[29] = {3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258};
-static const u8 length_extra[29] = {0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0};
-static const u16 dist_base[30] = {1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537, 2049, 3073,
-                                  4097, 6145, 8193, 12289, 16385, 24577};
-static const u8 dist_extra[30] = {0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13};
-
-static int codes(const Huffman *lengths, const Huffman *distances) {
-    for (;;) {
-        int symbol = decode(lengths);
-        if (symbol < 0 || inflate_error) return -1;
-        if (symbol < 256) { out_byte((u32)symbol); if (truncated) return 0; continue; }
-        if (symbol == 256) return 0;
-        symbol -= 257;
-        if (symbol >= 29) return -1;
-        u32 len = length_base[symbol]+bits(length_extra[symbol]);
-        int d = decode(distances);
-        if (d < 0 || d >= 30) return -1;
-        u32 dist = dist_base[d]+bits(dist_extra[d]);
-        if (inflate_error || dist > out_count || dist > 32768) return -1;
-        while (len--) out_byte(gz_window[(out_count-dist) & 32767]);
-        if (truncated) return 0;
-    }
-}
-
-static Huffman fixed_lengths, fixed_distances, dyn_lengths, dyn_distances;
-
-static int inflate_blocks(void) {
-    static int fixed_ready;
-    if (!fixed_ready) {
-        u8 l[288];
-        u32 i = 0;
-        for (; i < 144; i++) l[i] = 8;
-        for (; i < 256; i++) l[i] = 9;
-        for (; i < 280; i++) l[i] = 7;
-        for (; i < 288; i++) l[i] = 8;
-        huffman(&fixed_lengths, l, 288);
-        for (i = 0; i < 30; i++) l[i] = 5;
-        huffman(&fixed_distances, l, 30);
-        fixed_ready = 1;
-    }
-    u32 last;
-    do {
-        last = bits(1);
-        u32 type = bits(2);
-        if (inflate_error) return -1;
-        if (type == 0) {
-            bit_buffer = 0; bit_count = 0;
-            if (in_pos+4 > gz_len) return -1;
-            u32 len = gz_in[in_pos] | (u32)gz_in[in_pos+1] << 8;
-            in_pos += 4;
-            if (in_pos+len > gz_len) return -1;
-            while (len--) { out_byte(gz_in[in_pos++]); if (truncated) return 0; }
-        } else if (type == 1) {
-            if (codes(&fixed_lengths, &fixed_distances)) return -1;
-        } else if (type == 2) {
-            static const u8 order[19] = {16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15};
-            u8 l[320];
-            u32 nlen = bits(5)+257, ndist = bits(5)+1, ncode = bits(4)+4;
-            if (nlen > 286 || ndist > 30) return -1;
-            for (u32 i = 0; i < 19; i++) l[order[i]] = (u8)(i < ncode ? bits(3) : 0);
-            if (huffman(&dyn_lengths, l, 19) != 0) return -1;
-            for (u32 i = 0; i < nlen+ndist;) {
-                int symbol = decode(&dyn_lengths);
-                if (symbol < 0) return -1;
-                if (symbol < 16) { l[i++] = (u8)symbol; continue; }
-                u32 len = 0, repeat;
-                if (symbol == 16) { if (!i) return -1; len = l[i-1]; repeat = 3+bits(2); }
-                else if (symbol == 17) repeat = 3+bits(3);
-                else repeat = 11+bits(7);
-                if (i+repeat > nlen+ndist) return -1;
-                while (repeat--) l[i++] = (u8)len;
-            }
-            if (!l[256]) return -1;
-            if (huffman(&dyn_lengths, l, nlen) < 0 || huffman(&dyn_distances, l+nlen, ndist) < 0) return -1;
-            if (codes(&dyn_lengths, &dyn_distances)) return -1;
-        } else return -1;
-        if (truncated) return 0;
-    } while (!last);
-    return 0;
+static int page_sink(const unsigned char *data, unsigned n, void *context) {
+    (void)context;
+    for (u32 i = 0; i < n && !truncated; i++) body_byte(data[i]);
+    return truncated != 0;
 }
 
 /* The compressed body into the page. */
 static void inflate_body(void) {
-    in_pos = 0; bit_buffer = bit_count = out_count = inflate_error = 0;
+    u32 pos = 0;
     if (encoding == 1) {
         if (gz_len < 18 || gz_in[0] != 0x1f || gz_in[1] != 0x8b || gz_in[2] != 8) return;
         u32 flags = gz_in[3];
-        in_pos = 10;
-        if (flags & 4) in_pos += 2+(gz_in[in_pos] | (u32)gz_in[in_pos+1] << 8);
-        if (flags & 8) { while (in_pos < gz_len && gz_in[in_pos]) in_pos++; in_pos++; }
-        if (flags & 16) { while (in_pos < gz_len && gz_in[in_pos]) in_pos++; in_pos++; }
-        if (flags & 2) in_pos += 2;
-        if (in_pos >= gz_len) return;
-    } else if (gz_len >= 2 && (gz_in[0] & 15) == 8 && !((gz_in[0] << 8 | gz_in[1]) % 31)) in_pos = 2;  /* zlib, else raw deflate */
-    inflate_blocks();
+        pos = 10;
+        if (flags & 4) pos += 2+(gz_in[pos] | (u32)gz_in[pos+1] << 8);
+        if (flags & 8) { while (pos < gz_len && gz_in[pos]) pos++; pos++; }
+        if (flags & 16) { while (pos < gz_len && gz_in[pos]) pos++; pos++; }
+        if (flags & 2) pos += 2;
+        if (pos >= gz_len) return;
+    } else if (gz_len >= 2 && (gz_in[0] & 15) == 8 && !((gz_in[0] << 8 | gz_in[1]) % 31)) pos = 2;  /* zlib, else raw deflate */
+    inflate_stream(gz_in+pos, gz_len-pos, gz_window, page_sink, 0);
 }
 
 /* ---------- HTTP ---------- */
@@ -1565,11 +1559,22 @@ static u32 header_lines;
 static char location[600];
 static char content_type[64];
 
-static void http_reset(void) {
+/* A picture fetched instead of a page (see the images section): its index+1, and the file as it arrives. */
+static u32 fetch_image;
+static u8 *image_in;
+static u32 image_in_len, image_in_cap, image_in_owned, image_in_cut;
+static void image_buffer(void);
+
+static void response_reset(void) {
     http_state = R_HEADERS; status_code = 0; chunked = 0; content_length = 0; has_length = 0;
     body_received = 0; header_len = 0; header_lines = 0; chunk_left = 0; chunk_digits = 0; chunk_extension = 0;
-    location[0] = 0; content_type[0] = 0; unsupported = 0; refresh[0] = 0; keep_alive = 0;
+    location[0] = 0; content_type[0] = 0; unsupported = 0; keep_alive = 0;
     encoding = 0; gz_len = 0; gz_overflow = 0;
+}
+
+static void http_reset(void) {
+    response_reset();
+    refresh[0] = 0;
     html_state = H_TEXT; in_title = 0; list_depth = 0; charset_1251 = 0; utf8_need = 0; plain = 0;
     hide_top = 0; article_depth = 0; css_on = 0; css_reset();
     if (css_count) { memset(css_rules, 0, sizeof(css_rules)); css_count = 0; }
@@ -1624,6 +1629,13 @@ static void header_line(const char *line) {
 /* The empty line after the headers. */
 static void headers_done(void) {
     if (status_code >= 100 && status_code < 200) { header_lines = 0; return; }  /* 100 Continue, 103 Early Hints: the response follows */
+    if (fetch_image) {
+        http_state = chunked ? R_CHUNK_SIZE : R_BODY;
+        if (status_code == 204 || status_code == 304) { has_length = 1; content_length = 0; }
+        if (!chunked && !has_length) keep_alive = 0;
+        if (status_code < 300 && !encoding) image_buffer();
+        return;
+    }
     int html = !content_type[0];
     for (const char *c = content_type; *c; c++) {
         if (starts(c, "html")) html = 1;
@@ -1638,6 +1650,14 @@ static void headers_done(void) {
 
 static void body(const u8 *p, u32 n) {
     body_received += n;
+    if (fetch_image) {  /* the picture's file, as much as fits */
+        if (!image_in) return;
+        u32 room = image_in_cap-image_in_len;
+        if (n > room) { image_in_cut = 1; n = room; }
+        memcpy(image_in+image_in_len, p, n);
+        image_in_len += n;
+        return;
+    }
     if (unsupported || (status_code >= 300 && status_code < 400)) return;
     if (encoding) {  /* inflated when it has all arrived */
         if (!gz_in) { unsupported = 1; return; }
@@ -1809,9 +1829,21 @@ static void build_request(void) {
         port[k] = 0;
         add(request, &n, sizeof(request), port);
     }
-    add(request, &n, sizeof(request), "\r\nUser-Agent: Mozilla/5.0 (Linux; Mobile) GO1Browser/0.2 (Explay B220)\r\n"
-        "Accept: text/html,text/plain;q=0.9,*/*;q=0.5\r\nAccept-Language: ru,en;q=0.7\r\n");
-    add(request, &n, sizeof(request), gz_in ? "Accept-Encoding: gzip, deflate\r\n" : "Accept-Encoding: identity\r\n");
+    add(request, &n, sizeof(request), "\r\nUser-Agent: Mozilla/5.0 (Linux; Mobile) GO1Browser/0.2 (Explay B220)\r\n");
+    if (fetch_image) {
+        /* no WebP or AVIF in Accept: servers that choose by it send JPEG, PNG or GIF */
+        add(request, &n, sizeof(request), "Accept: image/jpeg,image/png,image/gif,*/*;q=0.5\r\nAccept-Encoding: identity\r\n");
+        static Url page;  /* the page's origin as Referer: some sites refuse pictures without one */
+        if (parse_url(current, &page)) {
+            add(request, &n, sizeof(request), page.https ? "Referer: https://" : "Referer: http://");
+            add(request, &n, sizeof(request), page.host);
+            if (page.port != (page.https ? 443u : 80u)) { add(request, &n, sizeof(request), ":"); add_number(request, &n, sizeof(request), page.port); }
+            add(request, &n, sizeof(request), "/\r\n");
+        }
+    } else {
+        add(request, &n, sizeof(request), "Accept: text/html,text/plain;q=0.9,*/*;q=0.5\r\nAccept-Language: ru,en;q=0.7\r\n");
+        add(request, &n, sizeof(request), gz_in ? "Accept-Encoding: gzip, deflate\r\n" : "Accept-Encoding: identity\r\n");
+    }
     cookie_header(request, &n, sizeof(request));
     if (post_now) {
         add(request, &n, sizeof(request), "Content-Type: application/x-www-form-urlencoded\r\nContent-Length: ");
@@ -2028,7 +2060,7 @@ static u32 scroll, selected, editing;
 
 static const char start_page[] =
     "<title>Браузер GO1</title><h1>Браузер GO1</h1>"
-    "<p>Левая экранная — адрес или поиск, правая — назад. Вверх/вниз — ссылки, влево/вправо — страницы. * — обновить, 0 — в закладки, 7 — режим чтения, # — сюда.</p>"
+    "<p>Левая экранная — адрес или поиск, правая — назад. Вверх/вниз — ссылки, влево/вправо — страницы. * — обновить, 0 — в закладки, 7 — режим чтения, 9 — все картинки, # — сюда. OK на [картинке] загружает её.</p>"
     "<ul><li><a href=\"https://lite.duckduckgo.com/lite/\">DuckDuckGo Lite</a> — поиск"
     "<li><a href=\"https://ru.m.wikipedia.org/\">Википедия</a>"
     "<li><a href=\"https://text.npr.org/\">NPR Text</a>"
@@ -2254,6 +2286,9 @@ static const char *start_page_html(void) {
     return start_html;
 }
 
+static void image_done(const char *error);
+static void image_stop(void);
+
 static void finish(const char *error) {
     api->timer(editing ? 100 : 0, editing ? 1 : 0);
     if (sock) {
@@ -2268,6 +2303,7 @@ static void finish(const char *error) {
     }
     reused = 0;
     net_step = N_DONE;
+    if (fetch_image) { image_done(error); return; }
     /* A compressed page is parsed only now: its <meta refresh> and scripts are known after this. */
     if (encoding && gz_len && !unsupported) {
         inflate_body();
@@ -2306,8 +2342,11 @@ static void finish(const char *error) {
     if (!error && use_tls) seed_store();
 }
 
+static void start_request(void);
+
 static void load(const char *address_text, int remember) {
     if (sock) { api->tcp_close(sock); sock = 0; }
+    image_stop();
     if (remember && current[0]) {
         if (history_count == HISTORY) {
             for (u32 i = 1; i < HISTORY; i++) copy(history[i-1], history[i], sizeof(history[0]));
@@ -2328,6 +2367,11 @@ static void load(const char *address_text, int remember) {
     use_tls = url.https;
     for (const char *h = url.host; *h && title_len+1 < sizeof(page_title)/2; h++) page_title[title_len++] = (u16)(u8)*h;
     page_title[title_len] = 0;
+    start_request();
+}
+
+/* The connection for `url`: the open one to the same site, or a new one. */
+static void start_request(void) {
     net_since = api->ms();
     api->timer(50, 1);
     if (idle_sock) {
@@ -2338,7 +2382,7 @@ static void load(const char *address_text, int remember) {
             reused = 1; tls_ready = use_tls;
             net_reuses++;
             build_request();
-            set_status("Загрузка…");
+            set_status(fetch_image ? "Картинка…" : "Загрузка…");
             net_step = N_IO;
             return;
         }
@@ -2348,6 +2392,135 @@ static void load(const char *address_text, int remember) {
     set_status("Подключение к сети…");
     net_step = N_PDP;
     api->net_start();
+}
+
+/* ---------- images ----------
+   A picture is fetched only on request: OK on its placeholder, or key 9 for
+   all of the page's. Its file is kept whole (up to IMAGE_IN_MAX: a JPEG cut
+   short still shows its top, a progressive one all of it at 1/8), decoded by
+   src/image.c to at most the screen width, and put below the line of its
+   placeholder: the lines after it move down. */
+#define IMAGE_IN_MAX (256*1024)
+#define IMAGE_HEIGHT_MAX 360
+#define IMAGE_RESERVE (192*1024)  /* heap left for decoding and the picture itself */
+static u32 fetch_all, fetch_failed, redirects_image;  /* fetch_failed: pictures of a key-9 run not shown */
+static char image_address[URL_MAX];
+
+static void image_free_input(void) {
+    if (image_in && image_in_owned) api->free(image_in);
+    image_in = 0; image_in_len = image_in_cap = image_in_owned = image_in_cut = 0;
+}
+
+/* Room for the file once its length is known: its own block, or the compressed-page buffer. */
+static void image_buffer(void) {
+    image_free_input();
+    u32 want = has_length && content_length ? content_length : 128*1024;
+    if (want > IMAGE_IN_MAX) want = IMAGE_IN_MAX;
+    u32 free_heap = api->heap_free();
+    if (want > GZ_IN && free_heap > want+IMAGE_RESERVE) {
+        image_in = api->alloc(want);
+        if (image_in) { image_in_cap = want; image_in_owned = 1; return; }
+    }
+    if (want <= GZ_IN && free_heap > want+IMAGE_RESERVE && (image_in = api->alloc(want ? want : 1))) {
+        image_in_cap = want; image_in_owned = 1; return;
+    }
+    if (gz_in) { image_in = gz_in; image_in_cap = GZ_IN; }
+}
+
+static void image_stop(void) {
+    if (fetch_image && images[fetch_image-1].state == I_LOADING) images[fetch_image-1].state = I_NONE;
+    fetch_image = 0;
+    fetch_all = 0;
+    image_free_input();
+}
+
+static void image_fetch(u32 index, const char *address) {
+    if (sock) { api->tcp_close(sock); sock = 0; }
+    copy(image_address, address, sizeof(image_address));
+    fetch_image = index+1;
+    images[index].state = I_LOADING;
+    response_reset();
+    image_free_input();
+    tls_ready = 0; received_total = 0; post_now = 0;
+    if (!parse_url(image_address, &url)) { finish("Неверный адрес картинки"); return; }
+    use_tls = url.https;
+    start_request();
+    set_status("Картинка…");
+}
+
+static void image_request(u32 index) {
+    static char address[URL_MAX];
+    resolve(link_base(), hrefs+images[index].src, address, sizeof(address));
+    redirects_image = 0;
+    image_fetch(index, address);
+}
+
+/* The next picture not yet tried, for key 9. */
+static void image_next(void) {
+    for (u32 i = 0; i < image_count; i++)
+        if (images[i].state == I_NONE) { image_request(i); fetch_all = 1; return; }
+    fetch_all = 0;
+}
+
+/* Room below the placeholder's line: everything after it moves down. */
+static void image_place(u32 index, const Picture *picture) {
+    Image *img = &images[index];
+    u32 line = img->line, y = line+1 < line_count ? lines[line+1].y : page_height, room = picture->height+4;
+    for (u32 i = line+1; i < line_count; i++) lines[i].y += room;
+    for (u32 i = 0; i < image_count; i++)
+        if (i != index && images[i].state == I_SHOWN && images[i].y >= y) images[i].y += room;
+    page_height += room;
+    if (y < scroll) scroll += room;  /* what is on the screen stays there */
+    img->pixels = picture->pixels;
+    img->width = (u16)picture->width;
+    img->height = (u16)picture->height;
+    img->y = y+2;
+}
+
+static void draw(void);
+
+static void image_done(const char *error) {
+    u32 index = fetch_image-1, all = fetch_all;
+    fetch_image = 0;
+    const char *problem = error;
+    if (!problem && status_code >= 300 && status_code < 400 && location[0] && redirects_image < 6) {
+        static char next[URL_MAX];
+        resolve(image_address, location, next, sizeof(next));
+        redirects_image++;
+        image_fetch(index, next);
+        fetch_all = all;
+        return;
+    }
+    if (!problem && status_code >= 400) problem = "Картинка: ошибка сервера";
+    else if (!problem && encoding) problem = "Картинка: сжата";
+    else if (!problem && !image_in) problem = "Мало памяти для картинки";
+    else if (!problem && !image_in_len) problem = "Картинка не пришла";
+    if (!problem) {
+        set_status("Обработка картинки…");  /* decoding takes seconds on the phone: say so first */
+        draw();
+        u32 free_heap = api->heap_free();
+        ImageMemory memory = {api->alloc, api->free, gz_window, free_heap > IMAGE_RESERVE ? free_heap-IMAGE_RESERVE : 0};
+        Picture picture;
+        int result = image_decode(image_in, image_in_len, WIDTH, IMAGE_HEIGHT_MAX, &memory, &picture);
+        stir_time();
+        if (result == IMAGE_OK) image_place(index, &picture);
+        else problem = result == IMAGE_FORMAT ? "Формат картинки не поддерживается" :
+                       result == IMAGE_MEMORY ? "Мало памяти для картинки" :
+                       result == IMAGE_LARGE ? "Картинка велика для телефона" : "Картинка повреждена";
+    }
+    image_free_input();
+    images[index].state = problem ? I_FAILED : I_SHOWN;
+    if (problem && problem != CUSTOM_STATUS) set_status(problem);
+    else if (!problem) status[0] = 0;
+    if (!error && use_tls) seed_store();
+    if (all) {
+        if (problem) fetch_failed++;
+        image_next();
+        if (!fetch_all && fetch_failed) {
+            set_status("Не показано картинок: ");
+            append_status_number(fetch_failed, "");
+        }
+    }
 }
 
 /* ---------- drawing ---------- */
@@ -2425,6 +2598,15 @@ static void draw_page(void) {
                 color = C_TEXT;
             }
             draw_chars(run->font, x, y, text+run->start, run->length, color, TOP, BOTTOM);
+        }
+    }
+    for (u32 i = 0; i < image_count; i++) {
+        const Image *img = &images[i];
+        if (img->state != I_SHOWN || img->y+img->height <= scroll || img->y >= scroll+VIEW) continue;
+        int x = MARGIN+((int)WIDTH-(int)img->width)/2;
+        for (u32 r = 0; r < img->height; r++) {
+            int y = TOP+(int)img->y-(int)scroll+(int)r;
+            if (y >= TOP && y < BOTTOM) memcpy(screen+y*W+x, img->pixels+r*img->width, img->width*2u);
         }
     }
     if (page_height > VIEW) {
@@ -2693,6 +2875,13 @@ static u32 previous_on_screen(u32 before) {
     return 0;
 }
 
+static void image_key(u32 index) {
+    if (loading() && !fetch_image) { set_status("Сначала дождитесь страницы"); return; }
+    if (images[index].state == I_SHOWN) return;
+    image_stop();
+    image_request(index);
+}
+
 static int page_key(u32 kind, u32 code) {
     if (kind != GO1_PRESS && kind != GO1_REPEAT) return 0;
     /* The next (previous) link on screen after (before) the selected one, or
@@ -2729,6 +2918,7 @@ static int page_key(u32 kind, u32 code) {
     } else if (kind != GO1_PRESS) return 0;
     else if ((code == GO1_OK || code == GO1_5) && selected) {
         if (links[selected-1].field) field_key(links[selected-1].field);
+        else if (links[selected-1].image) image_key(links[selected-1].image-1);
         else {
             static char next[URL_MAX];
             resolve(link_base(), hrefs+links[selected-1].href, next, sizeof(next));
@@ -2749,6 +2939,15 @@ static int page_key(u32 kind, u32 code) {
         load(again, 0);
     } else if (code == GO1_HASH) load("about:start", 1);
     else if (code == GO1_0) marks_add();
+    else if (code == GO1_9) {  /* all the page's pictures, one after another */
+        if (loading() && !fetch_image) set_status("Сначала дождитесь страницы");
+        else {
+            image_stop();
+            fetch_failed = 0;
+            image_next();
+            if (!fetch_image) set_status(image_count ? "Картинки уже загружены" : "На странице нет картинок");
+        }
+    }
     else if (code == GO1_7) {  /* reader mode: the page is loaded again without navigation and side bars */
         reader_mode = !reader_mode;
         if (!starts(current, "about:")) {

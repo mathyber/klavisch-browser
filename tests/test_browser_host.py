@@ -3,6 +3,7 @@ compressed pages, cookies, forms sent by GET and POST."""
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 import gzip
+import io
 import subprocess
 import sys
 import threading
@@ -67,7 +68,30 @@ body{display:none}
 <nav>nav text</nav><article><header>article head</header>body text</article><footer>page foot</footer>
 </body></html>'''
 
-JS_REDIRECT = '<html><head><script>window.location.replace("/echo/js");</script></head><body>Redirecting...</body></html>'
+PICTURES = '''<html><body><p>before</p>
+<img src="/pic.jpg" alt="Photo">
+<p>middle text</p>
+<img src="/pic.png">
+<img src="/pic.webp" alt="webp">
+<img src="/counter.gif" width="1" height="1">
+<img src="/decoration.png" alt="">
+<img src="/logo.svg" alt="Logo">
+<img src="data:image/gif;base64,R0lGOD" data-src="/lazy.gif">
+<img src="/big.jpg" srcset="/s100.jpg 100w, /s200.jpg 200w, /s800.jpg 800w">
+<img src="/moved.jpg" alt="moved">
+<a href="/elsewhere"><img src="/in-link.jpg" alt="Linked"></a>
+<p>after</p></body></html>'''
+
+
+def image_bytes(kind, width=300, height=200):
+    from PIL import Image
+    picture = Image.new('RGB', (width, height), (30, 120, 200))
+    stream = io.BytesIO()
+    picture.save(stream, kind)
+    return stream.getvalue()
+
+
+JS_REDIRECT ='<html><head><script>window.location.replace("/echo/js");</script></head><body>Redirecting...</body></html>'
 JS_NO_REDIRECT = ('<html><body><p>' + 'A page with plenty of its own text. '*10 + '</p>'
                   '<script>if (old) location.href = "/echo/no";</script></body></html>')
 GZ_REFRESH = b'<meta http-equiv="refresh" content="0; url=/echo/gz">'
@@ -126,6 +150,18 @@ class Handler(BaseHTTPRequestHandler):
             for part in (b'<p>chunk one ', b'chunk two</p>'):
                 self.wfile.write(b'%x\r\n%s\r\n' % (len(part), part))
             self.wfile.write(b'0\r\n\r\n')
+        elif path == '/pictures':
+            self.reply(PICTURES.encode())
+        elif path in ('/pic.jpg', '/in-link.jpg', '/s200.jpg', '/s100.jpg', '/s800.jpg', '/big.jpg'):
+            self.reply(image_bytes('JPEG', 800 if path == '/s800.jpg' else 300), [('Content-Type', 'image/jpeg')])
+        elif path == '/pic.png':
+            self.reply(image_bytes('PNG', 120, 60), [('Content-Type', 'image/png')])
+        elif path == '/lazy.gif':
+            self.reply(image_bytes('GIF', 100, 50), [('Content-Type', 'image/gif')])
+        elif path == '/pic.webp':
+            self.reply(image_bytes('WEBP'), [('Content-Type', 'image/webp')])
+        elif path == '/moved.jpg':
+            self.reply(b'', [('Location', '/pic.jpg')], code=302)
         elif path == '/hiding':
             self.reply(HIDING.encode())
         elif path == '/js-redirect':
@@ -291,6 +327,53 @@ class BrowserHostTests(unittest.TestCase):
         self.assertIn('late=1', out[3])  # a header after the long ones still counts
         self.assertIn('after early hints', out[5])
         self.assertIn('connections 1 reused 1', out[6])
+
+    def images(self, text):
+        """{src: (state, width, height, y)} from the "images" command."""
+        found = {}
+        for line in text.splitlines():
+            words = line.split()
+            if words and words[0] == 'image':
+                width, height = map(int, words[5].split('x'))
+                found[words[-1]] = (int(words[3]), width, height, int(words[7]))
+        return found
+
+    def test_pictures_load_on_request_and_move_the_text_below(self):
+        out = self.run_browser('load', self.base+'/pictures', 'page', 'images', 'ok', '1', 'images', 'request')
+        page = ' '.join(out[1].split())
+        self.assertIn('[1][Photo]', page)
+        self.assertIn('[2][картинка]', page)  # no alt
+        self.assertIn('[webp]', page)
+        self.assertIn('[Logo]', page)  # SVG: only its alt, not loadable
+        self.assertIn('[7][Linked]', page)  # inside a link: the link stays a link
+        before = self.images(out[2])
+        self.assertEqual(sorted(before), ['/in-link.jpg', '/lazy.gif', '/moved.jpg', '/pic.jpg', '/pic.png', '/pic.webp',
+                                          '/s200.jpg'])  # no counter pixel, no decoration, data-src, srcset
+        self.assertTrue(all(state == 0 for state, *_ in before.values()))  # nothing fetched by itself
+        after = self.images(out[4])
+        self.assertEqual(after['/pic.jpg'][:3], (2, 170, 113))  # 300x200 to the screen width
+        height_before = int(out[2].split()[2])
+        self.assertEqual(int(out[4].split()[2]), height_before+113+4)
+        self.assertIn('GET /pic.jpg HTTP/1.1', out[5])
+        self.assertIn('Accept: image/jpeg,image/png,image/gif', out[5])
+        self.assertIn('Accept-Encoding: identity', out[5])
+        self.assertIn(f'Referer: {self.base}/', out[5])
+
+    def test_key_nine_loads_all_pictures(self):
+        out = self.run_browser('load', self.base+'/pictures', 'keys', '9', 'images', 'status', 'net')
+        found = self.images(out[2])
+        self.assertEqual(found['/pic.png'][:3], (2, 120, 60))
+        self.assertEqual(found['/lazy.gif'][:3], (2, 100, 50))
+        self.assertEqual(found['/moved.jpg'][0], 2)  # after a redirect
+        self.assertEqual(found['/pic.webp'][0], 3)  # WebP: not decoded
+        self.assertIn('Не показано картинок: 1', out[3])
+        self.assertIn('connections 1 reused 8', out[4])  # all on the page's connection
+        ys = sorted(y for state, w, h, y in found.values() if state == 2)
+        heights = {y: h for state, w, h, y in found.values() if state == 2}
+        for a, b in zip(ys, ys[1:]):
+            self.assertGreaterEqual(b, a+heights[a])  # stacked, not overlapping
+        out = self.run_browser('load', self.base+'/pictures', 'keys', '9', 'load', self.base+'/form', 'images')
+        self.assertNotIn('image ', out[3])  # a new page starts without pictures
 
     def test_hidden_elements_and_style_rules(self):
         page = ' '.join(self.run_browser('load', self.base+'/hiding', 'page')[1].split())

@@ -17,6 +17,7 @@ from .paths import ROOT, BUILD, BEARSSL, CERTIFICATES, ZIG, zig_environment
 
 OUTPUT = BUILD
 SOURCE = ROOT/'src/browser.c'
+IMAGES = ROOT/'src/image.c'
 # BearSSL runs in ARM state: ARMv4T Thumb has no 32x32->64 multiply (UMULL), which
 # the 31-bit big-integer and elliptic-curve code uses; Thumb calls it through thunks.
 FLAGS = ['-marm', '-O2', '-DBR_USE_URANDOM=0', '-DBR_USE_WIN32_RAND=0', '-DBR_USE_UNIX_TIME=0',
@@ -150,7 +151,9 @@ def build():
     # p384.c with BearSSL: ARM state for UMULL.
     libraries = bearssl_sources() + [str(ROOT/'src/p384.c')]
     includes = [ROOT/'src/libc', BEARSSL/'inc', BEARSSL/'src']
-    program = compile_native(SOURCE, sources=[data], includes=includes, libraries=libraries, library_flags=FLAGS)
+    # image.c (JPEG, PNG, GIF, inflate) in ARM state too: tight loops, see its header.
+    program = compile_native(SOURCE, sources=[data], includes=includes, libraries=libraries, library_flags=FLAGS,
+                             arm_sources=[IMAGES])
     (OUTPUT/'BROWSER.GO1').write_bytes(program)
     return program, anchors
 
@@ -165,7 +168,7 @@ def build_host():
     libraries = bearssl_sources() + [str(ROOT/'src/p384.c')]
     environment = zig_environment()
     command = [str(ZIG), 'cc', '-target', 'x86-windows-gnu', '-O1', '-w', f'-I{ROOT/"sdk"}', f'-I{BEARSSL/"inc"}',
-               f'-I{BEARSSL/"src"}', f'-I{ROOT/"src"}', str(ROOT/'src/host_test.c'), str(data),
+               f'-I{BEARSSL/"src"}', f'-I{ROOT/"src"}', str(ROOT/'src/host_test.c'), str(data), str(IMAGES),
                *libraries, '-lws2_32', '-o', str(HOST)]
     result = subprocess.run(command, cwd=ROOT, env=environment, capture_output=True, text=True)
     if result.returncode:

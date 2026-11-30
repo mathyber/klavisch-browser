@@ -12,7 +12,9 @@
      sigs            certificate signatures verified and found remembered
      net             TCP connections made, requests on a kept-open one, retries,
                      TLS handshakes full and resumed, tickets received
-     parse FILE N    only the HTML parser, N times over a saved page: time per pass */
+     parse FILE N    only the HTML parser, N times over a saved page: time per pass
+     images          the page's pictures: state, size, place
+     decode FILE MAXW MAXH OUT   image_decode (src/image.c) of a file into a PPM file */
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include <stdio.h>
@@ -204,6 +206,53 @@ int main(int argc, char **argv) {
                 if (cookies[k].used) printf("%s=%s domain=%s path=%s%s\n", cookies[k].name, cookies[k].value, cookies[k].domain,
                                             cookies[k].path, cookies[k].host_only ? " host" : "");
         } else if (!strcmp(c, "status")) { print_utf8(status, wlen(status)); putchar('\n'); }
+        else if (!strcmp(c, "screen") && i+1 < argc) {  /* screen FILE: the screen as drawn, a PPM */
+            draw();
+            FILE *o = fopen(argv[++i], "wb");
+            if (o) {
+                fprintf(o, "P6\n%d %d\n255\n", W, H);
+                for (int k = 0; k < W*H; k++) {
+                    unsigned v = host_screen[k];
+                    fputc((int)((v >> 11) << 3), o); fputc((int)(((v >> 5) & 63) << 2), o); fputc((int)((v & 31) << 3), o);
+                }
+                fclose(o);
+            }
+        }
+        else if (!strcmp(c, "images")) {  /* the page's pictures: state (0 none, 1 loading, 2 shown, 3 failed), size, place */
+            printf("page height %u\n", page_height);
+            for (u32 k = 0; k < image_count; k++)
+                printf("image %u state %u size %ux%u y %u line %u src %s\n", k+1, images[k].state, images[k].width,
+                       images[k].height, images[k].y, images[k].line, hrefs+images[k].src);
+        }
+        else if (!strcmp(c, "decode") && i+4 < argc) {
+            /* decode FILE MAXW MAXH OUT: image_decode (src/image.c) into a PPM file; prints the result */
+            const char *in = argv[++i];
+            unsigned max_w = (unsigned)atoi(argv[++i]), max_h = (unsigned)atoi(argv[++i]);
+            const char *out = argv[++i];
+            FILE *f = fopen(in, "rb");
+            static unsigned char data[8 << 20], window[32768];
+            size_t size = f ? fread(data, 1, sizeof(data), f) : 0;
+            if (f) fclose(f);
+            ImageMemory memory = {h_alloc, h_free, window, 256*1024};  /* about what the phone has to spare */
+            Picture picture;
+            LARGE_INTEGER start, end, frequency;
+            QueryPerformanceFrequency(&frequency);
+            QueryPerformanceCounter(&start);
+            int result = image_decode(data, (unsigned)size, max_w, max_h, &memory, &picture);
+            QueryPerformanceCounter(&end);
+            printf("result %d size %ux%u time %.2f ms\n", result, picture.width, picture.height,
+                   (double)(end.QuadPart-start.QuadPart)*1000.0/(double)frequency.QuadPart);
+            if (!result) {
+                FILE *o = fopen(out, "wb");
+                fprintf(o, "P6\n%u %u\n255\n", picture.width, picture.height);
+                for (unsigned k = 0; k < picture.width*picture.height; k++) {
+                    unsigned v = picture.pixels[k];
+                    fputc((int)((v >> 11) << 3), o); fputc((int)(((v >> 5) & 63) << 2), o); fputc((int)((v & 31) << 3), o);
+                }
+                fclose(o);
+                h_free(picture.pixels);
+            }
+        }
         else if (!strcmp(c, "parse") && i+2 < argc) {
             /* parse FILE N: the HTML parser alone, N times over a saved page; prints the time per pass */
             FILE *f = fopen(argv[++i], "rb");
