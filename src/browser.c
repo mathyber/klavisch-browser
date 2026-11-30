@@ -1,11 +1,11 @@
 /* BROWSER.GO1: a simple text browser with HTTPS for the GO1 loader.
-   go1-title: Браузер
+   go1-title: Клавищ Браузер
 
 Packet data and TCP come from the firmware (GO1 API), TLS 1.0-1.2 from
 BearSSL with the Mozilla root certificates (tools/build_browser.py), text in
 antialiased Nokia Standard Multiscript (Latin, Cyrillic). HTML is read as a stream: text,
 headings, paragraphs, lists, links, image alt text and forms (sent by GET or
-POST); no scripts, styles or pictures. Cookies are kept while the browser
+POST); no scripts; of styles only what hides; pictures on request (image.c). Cookies are kept while the browser
 runs; responses may come gzip- or deflate-compressed. A query without a dot
 goes to DuckDuckGo Lite.
 
@@ -2059,12 +2059,11 @@ static u32 history_count;
 static u32 scroll, selected, editing;
 
 static const char start_page[] =
-    "<title>Браузер GO1</title><h1>Браузер GO1</h1>"
+    "<title>Клавищ Браузер</title><h1>Клавищ Браузер</h1>"
     "<p>Левая экранная — адрес или поиск, правая — назад. Вверх/вниз — ссылки, влево/вправо — страницы. * — обновить, 0 — в закладки, 7 — режим чтения, 9 — все картинки, # — сюда. OK на [картинке] загружает её.</p>"
     "<ul><li><a href=\"https://lite.duckduckgo.com/lite/\">DuckDuckGo Lite</a> — поиск"
     "<li><a href=\"https://ru.m.wikipedia.org/\">Википедия</a>"
     "<li><a href=\"https://text.npr.org/\">NPR Text</a>"
-    "<li><a href=\"https://lite.cnn.com/\">CNN Lite</a>"
     "<li><a href=\"https://news.ycombinator.com/\">Hacker News</a>"
     "<li><a href=\"https://example.org/\">example.org</a>"
     "<li><a href=\"http://info.cern.ch/\">Первый сайт (CERN)</a></ul>";
