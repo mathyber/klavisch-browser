@@ -4,6 +4,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 import gzip
 import subprocess
+import sys
 import threading
 import unittest
 import zlib
@@ -32,7 +33,7 @@ LONG = ''.join(f'<p>Line {i}: ' + 'word ' * (i % 17) + '</p>' for i in range(600
 
 
 class Handler(BaseHTTPRequestHandler):
-    protocol_version = 'HTTP/1.0'
+    protocol_version = 'HTTP/1.1'  # keep-alive, as most servers
 
     def reply(self, body, headers=(), code=200):
         self.send_response(code)
@@ -70,6 +71,31 @@ class Handler(BaseHTTPRequestHandler):
         elif path == '/cyr':
             self.reply('<form action="/echo"><input name="q" value="ВК"><input type="submit" value="Найти"></form>'
                        '<img alt="Картинка"> <a href="/путь?а=б">ссылка</a>'.encode())
+        elif path == '/close':  # says so: not kept
+            self.reply(b'<p>closing</p>', [('Connection', 'close')])
+            self.close_connection = True
+        elif path == '/stale':  # keep-alive promised, then closed: as a server's idle timeout
+            self.reply(b'<p>stale</p>')
+            self.close_connection = True
+        elif path == '/chunked':
+            self.send_response(200)
+            self.send_header('Content-Type', 'text/html')
+            self.send_header('Transfer-Encoding', 'chunked')
+            self.end_headers()
+            for part in (b'<p>chunk one ', b'chunk two</p>'):
+                self.wfile.write(b'%x\r\n%s\r\n' % (len(part), part))
+            self.wfile.write(b'0\r\n\r\n')
+        elif path == '/huge-headers':  # like Wikipedia: two Content-Security-Policy lines of 6 KB and more
+            self.reply(b'<p>after huge headers</p>', [('Content-Security-Policy', 'x'*7000),
+                                                      ('Content-Security-Policy-Report-Only', 'y'*7000),
+                                                      ('Set-Cookie', 'late=1; Path=/')])
+        elif path == '/early':  # 103 Early Hints before the response
+            self.send_response_only(103)
+            self.send_header('Link', '</style.css>; rel=preload')
+            self.end_headers()
+            self.reply(b'<p>after early hints</p>')
+        elif path == '/redirect':
+            self.reply(b'moved', [('Location', '/echo/after')], code=302)
         elif path.startswith('/echo'):
             self.reply(f'<p>GET {path}</p>'.encode())
         else:
@@ -85,13 +111,20 @@ class Handler(BaseHTTPRequestHandler):
         pass
 
 
+class Server(ThreadingHTTPServer):
+    def handle_error(self, request, client_address):
+        # The browser exits with its kept-alive connection open: not an error.
+        if not isinstance(sys.exc_info()[1], ConnectionResetError):
+            super().handle_error(request, client_address)
+
+
 @unittest.skipUnless(BEARSSL.exists() and CERTIFICATES.exists(), 'BearSSL and cacert.pem required')
 class BrowserHostTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         from tools.build_browser import build_host
         cls.exe = build_host()
-        cls.server = ThreadingHTTPServer(('127.0.0.1', 0), Handler)
+        cls.server = Server(('127.0.0.1', 0), Handler)
         threading.Thread(target=cls.server.serve_forever, daemon=True).start()
         cls.base = f'http://127.0.0.1:{cls.server.server_address[1]}'
 
@@ -182,6 +215,33 @@ class BrowserHostTests(unittest.TestCase):
         self.assertIn('[Картинка]', out[1])
         self.assertIn('GET/echo?q=%D0%92%D0%9A', ''.join(out[3].split()))
         self.assertIn('GET /%D0%BF%D1%83%D1%82%D1%8C?%D0%B0=%D0%B1 HTTP/1.1', out[6])
+
+    def test_keep_alive_reuses_the_connection(self):
+        out = self.run_browser('load', self.base+'/form', 'load', self.base+'/chunked', 'page', 'load', self.base+'/redirect',
+                               'page', 'load', self.base+'/echo/x', 'request', 'net')
+        self.assertIn('chunk one chunk two', ' '.join(out[2].split()))
+        self.assertIn('GET /echo/after', out[4])
+        self.assertNotIn('Connection: close', out[6])
+        self.assertIn('connections 1 reused 4 retries 0', out[7])
+
+    def test_connection_close_is_not_reused(self):
+        out = self.run_browser('load', self.base+'/close', 'load', self.base+'/echo/y', 'page', 'net')
+        self.assertIn('GET /echo/y', out[2])
+        self.assertIn('connections 2 reused 0 retries 0', out[3])
+
+    def test_connection_closed_while_idle_is_retried(self):
+        out = self.run_browser('load', self.base+'/stale', 'load', self.base+'/echo/z', 'page', 'net')
+        self.assertIn('GET /echo/z', out[2])
+        self.assertIn('connections 2 reused 1 retries 1', out[3])
+
+    def test_headers_longer_than_the_buffer_and_early_hints(self):
+        out = self.run_browser('load', self.base+'/huge-headers', 'page', 'status', 'cookies',
+                               'load', self.base+'/early', 'page', 'net')
+        self.assertIn('after huge headers', out[1])
+        self.assertEqual(out[2].strip(), '')
+        self.assertIn('late=1', out[3])  # a header after the long ones still counts
+        self.assertIn('after early hints', out[5])
+        self.assertIn('connections 1 reused 1', out[6])
 
 
 if __name__ == '__main__':

@@ -9,7 +9,9 @@
      request         print the last request sent
      cookies         print the cookies kept
      status          print the status line
-     sigs            certificate signatures verified and found remembered */
+     sigs            certificate signatures verified and found remembered
+     net             TCP connections made, requests on a kept-open one, retries,
+                     TLS handshakes full and resumed, tickets received */
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include <stdio.h>
@@ -193,6 +195,8 @@ int main(int argc, char **argv) {
         } else if (!strcmp(c, "edit")) { u16 z = 0; print_utf8(edit, edit_len); (void)z; putchar('\n'); }
         else if (!strcmp(c, "sigs")) printf("signatures verified %u (P-384 %u), remembered %u, built in %u, suite %04x\n", sig_verified, sig_p384, sig_hits, sig_seeded,
                                                (unsigned)sc.eng.session.cipher_suite);
+        else if (!strcmp(c, "net")) printf("connections %u reused %u retries %u tls full %u resumed %u tickets %u\n",
+                                              net_connects, net_reuses, net_retries, tls_full, tls_resumed, tls_tickets);
         else if (!strcmp(c, "request")) { fwrite(request, 1, request_len, stdout); putchar('\n'); }
         else if (!strcmp(c, "cookies")) {
             for (u32 k = 0; k < COOKIE_MAX; k++)

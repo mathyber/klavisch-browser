@@ -123,6 +123,24 @@ def generate():
     return target, len(entries)
 
 
+HANDSHAKE = ROOT/'src/bearssl/ssl_hs_client.t0'
+
+
+def bearssl_sources():
+    """BearSSL's C files, with the client handshake generated from src/bearssl/ssl_hs_client.t0
+    (session tickets added) by BearSSL's own T0 compiler instead of the shipped one."""
+    import subprocess
+    OUTPUT.mkdir(parents=True, exist_ok=True)
+    generated = OUTPUT/'ssl_hs_client'
+    result = subprocess.run([str(BEARSSL/'T0Comp.exe'), '-o', str(generated), '-r', 'br_ssl_hs_client',
+                             str(BEARSSL/'src/ssl/ssl_hs_common.t0'), str(HANDSHAKE)], capture_output=True, text=True)
+    if result.returncode:
+        raise ValueError('T0Comp failed:\n'+result.stdout+result.stderr)
+    original = BEARSSL/'src/ssl/ssl_hs_client.c'
+    sources = sorted(str(p) for p in (BEARSSL/'src').rglob('*.c') if p != original)
+    return sources + [str(generated.with_suffix('.c'))]
+
+
 def build():
     if not (BEARSSL/'inc/bearssl.h').exists():
         raise ValueError(f'BearSSL is missing in {BEARSSL}: run python -m tools.fetch_inputs')
@@ -130,7 +148,7 @@ def build():
         raise ValueError(f'Root certificates are missing ({CERTIFICATES}): run python -m tools.fetch_inputs')
     data, anchors = generate()
     # p384.c with BearSSL: ARM state for UMULL.
-    libraries = sorted(str(p) for p in (BEARSSL/'src').rglob('*.c')) + [str(ROOT/'src/p384.c')]
+    libraries = bearssl_sources() + [str(ROOT/'src/p384.c')]
     includes = [ROOT/'src/libc', BEARSSL/'inc', BEARSSL/'src']
     program = compile_native(SOURCE, sources=[data], includes=includes, libraries=libraries, library_flags=FLAGS)
     (OUTPUT/'BROWSER.GO1').write_bytes(program)
@@ -144,7 +162,7 @@ def build_host():
     """browser.c on the PC with sockets for the GO1 API (src/host_test.c), for tests."""
     import subprocess
     data, _ = generate()
-    libraries = sorted(str(p) for p in (BEARSSL/'src').rglob('*.c')) + [str(ROOT/'src/p384.c')]
+    libraries = bearssl_sources() + [str(ROOT/'src/p384.c')]
     environment = zig_environment()
     command = [str(ZIG), 'cc', '-target', 'x86-windows-gnu', '-O1', '-w', f'-I{ROOT/"sdk"}', f'-I{BEARSSL/"inc"}',
                f'-I{BEARSSL/"src"}', f'-I{ROOT/"src"}', str(ROOT/'src/host_test.c'), str(data),

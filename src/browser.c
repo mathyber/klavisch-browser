@@ -1204,14 +1204,16 @@ static void inflate_body(void) {
 enum { R_HEADERS, R_BODY, R_CHUNK_SIZE, R_CHUNK_DATA, R_CHUNK_END, R_DONE };
 static u32 http_state, status_code, chunked, content_length, has_length, body_received, header_len, chunk_left;
 static u32 chunk_digits, chunk_extension, unsupported;
-static char header[8192];
+static u32 keep_alive;  /* the server lets the connection stay open after this response */
+static char header[2048];  /* the header line being read; longer lines are cut (a 6 KB CSP is useless here) */
+static u32 header_lines;
 static char location[600];
 static char content_type[64];
 
 static void http_reset(void) {
     http_state = R_HEADERS; status_code = 0; chunked = 0; content_length = 0; has_length = 0;
-    body_received = 0; header_len = 0; chunk_left = 0; chunk_digits = 0; chunk_extension = 0;
-    location[0] = 0; content_type[0] = 0; unsupported = 0; refresh[0] = 0;
+    body_received = 0; header_len = 0; header_lines = 0; chunk_left = 0; chunk_digits = 0; chunk_extension = 0;
+    location[0] = 0; content_type[0] = 0; unsupported = 0; refresh[0] = 0; keep_alive = 0;
     encoding = 0; gz_len = 0; gz_overflow = 0;
     html_state = H_TEXT; in_title = 0; list_depth = 0; charset_1251 = 0; utf8_need = 0; plain = 0;
 }
@@ -1225,41 +1227,45 @@ static void header_value(const char *line, char *out, u32 capacity) {
     copy(out, line, capacity);
 }
 
-static void headers_done(void) {
-    header[header_len] = 0;
-    char *line = header, value[64];
-    const char *p = line;
-    while (*p && *p != ' ') p++;
-    while (*p == ' ') p++;
-    while (*p >= '0' && *p <= '9') status_code = status_code*10+(u32)(*p++-'0');
-    while (*line) {
-        char *end = line;
-        while (*end && *end != '\n') end++;
-        char saved = *end;
-        *end = 0;
-        if (end > line && end[-1] == '\r') end[-1] = 0;
-        if (header_is(line, "location")) header_value(line, location, sizeof(location));
-        else if (header_is(line, "set-cookie")) { const char *v = line+11; while (*v == ' ') v++; cookie_set(v); }
-        else if (header_is(line, "content-encoding")) {
-            header_value(line, value, sizeof(value));
-            if (starts(value, "gzip") || starts(value, "x-gzip")) encoding = 1;
-            else if (starts(value, "deflate")) encoding = 2;
-            else if (value[0] && !starts(value, "identity")) unsupported = 1;
-        }
-        else if (header_is(line, "content-type")) {
-            header_value(line, content_type, sizeof(content_type));
-            for (char *c = content_type; *c; c++) if (*c >= 'A' && *c <= 'Z') *c = (char)(*c+32);
-        } else if (header_is(line, "transfer-encoding")) {
-            header_value(line, value, sizeof(value));
-            if (starts(value, "chunked")) chunked = 1;
-        } else if (header_is(line, "content-length")) {
-            header_value(line, value, sizeof(value));
-            for (const char *v = value; *v >= '0' && *v <= '9'; v++) content_length = content_length*10+(u32)(*v-'0');
-            has_length = 1;
-        }
-        *end = saved;
-        line = saved ? end+1 : end;
+/* One header line, without its line end. The first is the status line. */
+static void header_line(const char *line) {
+    char value[64];
+    if (!header_lines++) {
+        status_code = 0;
+        keep_alive = starts(line, "http/1.1");  /* HTTP/1.1 is persistent unless "Connection: close" */
+        const char *p = line;
+        while (*p && *p != ' ') p++;
+        while (*p == ' ') p++;
+        while (*p >= '0' && *p <= '9') status_code = status_code*10+(u32)(*p++-'0');
+        return;
     }
+    if (header_is(line, "location")) header_value(line, location, sizeof(location));
+    else if (header_is(line, "set-cookie")) { const char *v = line+11; while (*v == ' ') v++; cookie_set(v); }
+    else if (header_is(line, "content-encoding")) {
+        header_value(line, value, sizeof(value));
+        if (starts(value, "gzip") || starts(value, "x-gzip")) encoding = 1;
+        else if (starts(value, "deflate")) encoding = 2;
+        else if (value[0] && !starts(value, "identity")) unsupported = 1;
+    }
+    else if (header_is(line, "content-type")) {
+        header_value(line, content_type, sizeof(content_type));
+        for (char *c = content_type; *c; c++) if (*c >= 'A' && *c <= 'Z') *c = (char)(*c+32);
+    } else if (header_is(line, "transfer-encoding")) {
+        header_value(line, value, sizeof(value));
+        if (starts(value, "chunked")) chunked = 1;
+    } else if (header_is(line, "content-length")) {
+        header_value(line, value, sizeof(value));
+        for (const char *v = value; *v >= '0' && *v <= '9'; v++) content_length = content_length*10+(u32)(*v-'0');
+        has_length = 1;
+    } else if (header_is(line, "connection")) {
+        header_value(line, value, sizeof(value));
+        if (starts(value, "close")) keep_alive = 0;
+    }
+}
+
+/* The empty line after the headers. */
+static void headers_done(void) {
+    if (status_code >= 100 && status_code < 200) { header_lines = 0; return; }  /* 100 Continue, 103 Early Hints: the response follows */
     int html = !content_type[0];
     for (const char *c = content_type; *c; c++) {
         if (starts(c, "html")) html = 1;
@@ -1268,6 +1274,8 @@ static void headers_done(void) {
     if (!html && starts(content_type, "text/")) { plain = 1; pre = 1; }
     else if (!html && status_code < 300) unsupported = 1;
     http_state = chunked ? R_CHUNK_SIZE : R_BODY;
+    if (status_code == 204 || status_code == 304) { has_length = 1; content_length = 0; }  /* never a body */
+    if (!chunked && !has_length) keep_alive = 0;  /* the body ends when the server closes */
 }
 
 static void body(const u8 *p, u32 n) {
@@ -1290,12 +1298,16 @@ static int http_bytes(const u8 *p, u32 n) {
         u8 b = p[i];
         switch (http_state) {
         case R_HEADERS:
-            if (header_len+1 < sizeof(header)) header[header_len++] = (char)b;
-            if ((header_len >= 4 && !memcmp(header+header_len-4, "\r\n\r\n", 4)) ||
-                (header_len >= 2 && header[header_len-1] == '\n' && header[header_len-2] == '\n')) {
-                headers_done();
-                if (http_state == R_BODY && has_length && !content_length) { http_state = R_DONE; return 1; }
-            }
+            if (b == '\n') {
+                if (header_len && header[header_len-1] == '\r') header_len--;
+                header[header_len] = 0;
+                if (header_len) header_line(header);
+                else if (header_lines) {
+                    headers_done();
+                    if (http_state == R_BODY && has_length && !content_length) { http_state = R_DONE; return 1; }
+                }
+                header_len = 0;
+            } else if (header_len+1 < sizeof(header)) header[header_len++] = (char)b;
             break;
         case R_BODY: {
             u32 take = n-i;
@@ -1345,6 +1357,70 @@ static u8 tls_in[BR_SSL_BUFSIZE_INPUT];
 static u8 tls_out[4096+85];
 static u32 tls_ready;
 
+/* Keep-alive: after a complete response the socket stays open ("idle") for the
+   next request to the same site, which then needs no TCP connect and no TLS
+   handshake. A connection the server has closed meanwhile is noticed when the
+   request gets no answer, and the request goes again on a new connection. */
+#define IDLE_MAX_MS 60000
+static u32 idle_sock, idle_https, idle_port, idle_since, reused;
+static char idle_host[128];
+static u32 net_connects, net_reuses, net_retries;  /* counters for tests */
+
+/* TLS session resumption: the master secret of each site's last full handshake,
+   kept in memory while the browser runs. A resumed handshake is symmetric
+   crypto only: no certificate chain, no ECDHE, no signature. The server proves
+   it holds the same master secret, so the certificate checked at the full
+   handshake still stands for it.
+   Two ways to resume: the session ID (the server keeps the session), or a
+   session ticket (RFC 5077: the server hands the client its session state,
+   encrypted with the server's own key). Most large sites (Cloudflare, Google)
+   only do tickets. BearSSL 0.6 has no tickets on the client side; the handshake
+   used here is built from src/bearssl/ssl_hs_client.t0, which adds them. */
+#define SESSIONS 8
+#define TICKET_MAX 512  /* BR_TICKET_MAX in src/bearssl/ssl_hs_client.t0 */
+extern unsigned char br_ticket[TICKET_MAX];  /* offered in the next ClientHello; then the one received */
+extern size_t br_ticket_len;
+extern int br_ticket_received;               /* the last handshake brought a new ticket */
+typedef struct { char host[128]; u32 port, last, ticket_len; br_ssl_session_parameters p; u8 ticket[TICKET_MAX]; } Session;
+static Session sessions[SESSIONS];
+static u32 session_clock, offered_len, tls_full, tls_resumed, tls_tickets;  /* tls_*: counters for tests */
+static u8 offered_id[32];
+
+static Session *session_find(const char *host, u32 port) {
+    for (u32 i = 0; i < SESSIONS; i++)
+        if (sessions[i].host[0] && sessions[i].port == port && same(sessions[i].host, host)) return &sessions[i];
+    return 0;
+}
+
+static void session_forget(const char *host, u32 port) {
+    Session *s = session_find(host, port);
+    if (s) memset(s, 0, sizeof(*s));
+}
+
+/* Handshake finished: remember the session (or that the server gave none). */
+static void session_done(void) {
+    br_ssl_session_parameters p;
+    br_ssl_engine_get_session_parameters(&sc.eng, &p);
+    /* A server resuming echoes the session ID offered (with a ticket, a random one). */
+    int resumed = offered_len && p.session_id_len == offered_len && !memcmp(p.session_id, offered_id, offered_len);
+    if (resumed) tls_resumed++; else tls_full++;
+    int ticket = br_ticket_received && br_ticket_len <= TICKET_MAX;
+    if (ticket) tls_tickets++;
+    Session *s = session_find(url.host, url.port);
+    if (!resumed && !ticket && !p.session_id_len) { if (s) memset(s, 0, sizeof(*s)); return; }  /* nothing to resume with */
+    if (!s) {
+        s = &sessions[0];
+        for (u32 i = 1; i < SESSIONS; i++) if (sessions[i].last < s->last) s = &sessions[i];
+        memset(s, 0, sizeof(*s));
+        copy(s->host, url.host, sizeof(s->host));
+        s->port = url.port;
+    }
+    s->p = p;
+    if (ticket) { memcpy(s->ticket, br_ticket, br_ticket_len); s->ticket_len = (u32)br_ticket_len; }
+    else if (!resumed) s->ticket_len = 0;  /* a resumed session keeps its ticket unless renewed */
+    s->last = ++session_clock;
+}
+
 static void add(char *out, u32 *n, u32 capacity, const char *s) { while (*s && *n+1 < capacity) out[(*n)++] = *s++; out[*n] = 0; }
 
 /* A form sent by POST: the body for the next load, then for its request. */
@@ -1384,7 +1460,7 @@ static void build_request(void) {
         add_number(request, &n, sizeof(request), post_len);
         add(request, &n, sizeof(request), "\r\n");
     }
-    add(request, &n, sizeof(request), "Connection: close\r\n\r\n");
+    add(request, &n, sizeof(request), "\r\n");  /* HTTP/1.1: the connection stays open */
     if (post_now && n+post_len < sizeof(request)) { memcpy(request+n, post_body, post_len); n += post_len; }
     request_len = n;
     request_sent = 0;
@@ -1425,7 +1501,39 @@ static void start_tls(void) {
     br_sha256_out(&snapshot, seed);
     stir(seed, sizeof(seed));
     br_ssl_engine_inject_entropy(&sc.eng, seed, sizeof(seed));
-    br_ssl_client_reset(&sc, url.host, 0);
+    const Session *s = session_find(url.host, url.port);
+    offered_len = 0;
+    br_ticket_len = 0;  /* no ticket to offer: the empty extension asks for one */
+    if (s) {
+        br_ssl_session_parameters p = s->p;
+        if (s->ticket_len) {
+            /* RFC 5077: a fresh session ID next to the ticket; the server echoes it when it resumes. */
+            stir_time();
+            snapshot = pool;
+            br_sha256_out(&snapshot, p.session_id);
+            stir(p.session_id, 32);
+            p.session_id_len = 32;
+            memcpy(br_ticket, s->ticket, s->ticket_len);
+            br_ticket_len = s->ticket_len;
+        }
+        br_ssl_engine_set_session_parameters(&sc.eng, &p);
+        offered_len = p.session_id_len;
+        memcpy(offered_id, p.session_id, offered_len);
+    }
+    br_ssl_client_reset(&sc, url.host, offered_len != 0);
+}
+
+/* A reused connection failed before any answer: the server had closed it
+   while idle. Send the request again on a new connection. */
+static int retry_fresh(void) {
+    if (!reused || received_total) return 0;
+    api->tcp_close(sock);
+    sock = 0; reused = 0; tls_ready = 0;
+    net_retries++;
+    net_step = N_PDP; net_since = api->ms();
+    api->net_start();
+    set_status("Соединение…");
+    return 1;
 }
 
 /* Moves bytes; returns 0 to wait for the next tick. */
@@ -1433,13 +1541,14 @@ static int io_plain(void) {
     if (request_sent < request_len) {
         u32 r = api->tcp_send(sock, request+request_sent, request_len-request_sent);
         if (r == GO1_AGAIN) return 0;
-        if (r == GO1_ERROR || r == 0) { finish("Ошибка отправки"); return 0; }
+        if (r == GO1_ERROR || r == 0) { if (!retry_fresh()) finish("Ошибка отправки"); return 0; }
         request_sent += r;
         return 1;
     }
     u8 buffer[1024];
     u32 r = api->tcp_recv(sock, buffer, sizeof(buffer));
     if (r == GO1_AGAIN) return 0;
+    if ((r == GO1_ERROR || r == 0) && retry_fresh()) return 0;
     if (r == GO1_ERROR) { finish(received_total ? 0 : "Ошибка приёма"); return 0; }
     if (r == 0) { finish(http_state == R_HEADERS ? "Сервер закрыл соединение" : 0); return 0; }
     received_total += r;
@@ -1453,7 +1562,9 @@ static int io_tls(void) {
     unsigned state = br_ssl_engine_current_state(e);
     size_t len;
     if (state & BR_SSL_CLOSED) {
+        if (retry_fresh()) return 0;
         int err = br_ssl_engine_last_error(e);
+        if (!tls_ready) session_forget(url.host, url.port);  /* a failed resumption is not offered again */
         if (!err || http_state != R_HEADERS) { finish(0); return 0; }
         const char *message = tls_error(err);
         if (message) finish(message);
@@ -1464,7 +1575,7 @@ static int io_tls(void) {
         unsigned char *buf = br_ssl_engine_sendrec_buf(e, &len);
         u32 r = api->tcp_send(sock, buf, (u32)len);
         if (r == GO1_AGAIN) return 0;
-        if (r == GO1_ERROR || r == 0) { finish("Ошибка отправки"); return 0; }
+        if (r == GO1_ERROR || r == 0) { if (!retry_fresh()) finish("Ошибка отправки"); return 0; }
         br_ssl_engine_sendrec_ack(e, r);
         return 1;
     }
@@ -1477,7 +1588,7 @@ static int io_tls(void) {
         return 1;
     }
     if ((state & BR_SSL_SENDAPP) && request_sent < request_len) {
-        tls_ready = 1;
+        if (!tls_ready) { tls_ready = 1; session_done(); }
         unsigned char *buf = br_ssl_engine_sendapp_buf(e, &len);
         u32 n = request_len-request_sent;
         if (n > len) n = (u32)len;
@@ -1492,6 +1603,7 @@ static int io_tls(void) {
         u32 r = api->tcp_recv(sock, buf, (u32)len);
         if (r == GO1_AGAIN) return 0;
         if (r == GO1_ERROR || r == 0) {
+            if (retry_fresh()) return 0;
             finish(http_state != R_HEADERS ? 0 : r ? "Ошибка приёма" : "Сервер закрыл соединение");
             return 0;
         }
@@ -1524,6 +1636,7 @@ static void net_tick(void) {
         u32 r = api->tcp_connect(sock, address, url.port);
         if (r == 0) {
             stir_time();
+            net_connects++;
             build_request();
             if (use_tls) { set_status("Защищённое соединение…"); start_tls(); }
             else set_status("Загрузка…");
@@ -1535,6 +1648,9 @@ static void net_tick(void) {
     case N_IO:
         for (u32 i = 0; i < 48 && net_step == N_IO; i++)
             if (!(use_tls ? io_tls() : io_plain())) break;
+        /* A reused connection silent for long: probably dropped by the server or the network
+           on the way. Not for a POST, which the server might have taken already. */
+        if (net_step == N_IO && reused && !received_total && !post_now && api->ms()-net_since > 15000) retry_fresh();
         if (net_step == N_IO) {
             if (tls_ready || !use_tls) { set_status("Загрузка "); append_status_number(received_total/1024, " КБ"); }
             if (api->ms()-net_since > 120000) finish("Слишком долго");
@@ -1782,7 +1898,17 @@ static const char *start_page_html(void) {
 
 static void finish(const char *error) {
     api->timer(editing ? 100 : 0, editing ? 1 : 0);
-    if (sock) { api->tcp_close(sock); sock = 0; }
+    if (sock) {
+        /* A whole response on a connection the server keeps open: park it for the next request. */
+        int open = !error && http_state == R_DONE && keep_alive &&
+                   (!use_tls || !(br_ssl_engine_current_state(&sc.eng) & BR_SSL_CLOSED));
+        if (open) {
+            idle_sock = sock; idle_https = use_tls; idle_port = url.port; idle_since = api->ms();
+            copy(idle_host, url.host, sizeof(idle_host));
+        } else api->tcp_close(sock);
+        sock = 0;
+    }
+    reused = 0;
     net_step = N_DONE;
     if (!error && refresh[0] && redirects < 6 && status_code < 300) copy(location, refresh, sizeof(location));
     if (!error && ((status_code >= 300 && status_code < 400) || refresh[0]) && location[0] && redirects < 6) {
@@ -1841,11 +1967,26 @@ static void load(const char *address_text, int remember) {
     use_tls = url.https;
     for (const char *h = url.host; *h && title_len+1 < sizeof(page_title)/2; h++) page_title[title_len++] = (u16)(u8)*h;
     page_title[title_len] = 0;
+    net_since = api->ms();
+    api->timer(50, 1);
+    if (idle_sock) {
+        u32 fresh = net_since-idle_since < IDLE_MAX_MS;
+        if (fresh && idle_https == use_tls && idle_port == url.port && same(idle_host, url.host)) {
+            /* Same site: the open connection (and its TLS session) carries the request. */
+            sock = idle_sock; idle_sock = 0;
+            reused = 1; tls_ready = use_tls;
+            net_reuses++;
+            build_request();
+            set_status("Загрузка…");
+            net_step = N_IO;
+            return;
+        }
+        api->tcp_close(idle_sock);
+        idle_sock = 0;
+    }
     set_status("Подключение к сети…");
     net_step = N_PDP;
-    net_since = api->ms();
     api->net_start();
-    api->timer(50, 1);
 }
 
 /* ---------- drawing ---------- */
@@ -2302,7 +2443,8 @@ u32 go1_main(const Go1Api *program_api, u32 message, u32 parameter) {
         gz_in = api->alloc(GZ_IN);
         gz_window = gz_in ? api->alloc(32768) : 0;
         if (!gz_window && gz_in) { api->free(gz_in); gz_in = 0; }
-        history_count = 0; editing = 0; net_step = N_IDLE; sock = 0;
+        history_count = 0; editing = 0; net_step = N_IDLE; sock = 0; idle_sock = 0; reused = 0;
+        memset(sessions, 0, sizeof(sessions));
         show_internal(start_page_html(), "about:start");
         draw();
         return 1;
@@ -2310,6 +2452,7 @@ u32 go1_main(const Go1Api *program_api, u32 message, u32 parameter) {
     if (message == GO1_CLOSE) {
         api->timer(0, 0);
         if (sock) { api->tcp_close(sock); sock = 0; }
+        if (idle_sock) { api->tcp_close(idle_sock); idle_sock = 0; }
         if (gz_in) { api->free(gz_in); api->free(gz_window); gz_in = gz_window = 0; }
         return 1;
     }
