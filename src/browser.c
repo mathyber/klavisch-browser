@@ -336,7 +336,9 @@ static void block(u32 gap) {
 #define URL_MAX 1600
 typedef struct { u32 https, port; char host[128]; char path[URL_MAX]; } Url;
 static char current[URL_MAX];
+static char base_href[URL_MAX];  /* <base href>: what the page's links are relative to, if not `current` */
 static Url url;  /* of the page being loaded */
+static const char *link_base(void) { return base_href[0] ? base_href : current; }
 
 static void copy(char *dst, const char *src, u32 capacity) {
     u32 n = 0;
@@ -472,8 +474,11 @@ static void title_char(u32 c) {
 
 static void put_utf8(char *out, u32 *n, u32 capacity, u32 c);
 
+static u32 hide_top;  /* inside a skipped element (see element_hidden) */
+
 static void text_char(u32 c) {
     if (in_title) { title_char(c); return; }
+    if (hide_top) return;
     if (in_select) {  /* option labels are not page text */
         if (in_option) {
             if (c == '\n' || c == '\t' || c == '\r') c = ' ';
@@ -678,6 +683,319 @@ static void textarea_done(void) {
     in_textarea = 0;
 }
 
+/* ---------- what not to show: hidden elements, minimal CSS, reader mode ----------
+   An element is skipped with all its contents when it has the hidden attribute,
+   aria-hidden="true", display:none or visibility:hidden in its style attribute,
+   or a class, id or tag that a <style> block on the page hides with a simple
+   rule (".menu", "#cookies", "nav", "div.x"; no combinators). Rules inside
+   @media blocks count only when they could apply to a 176-pixel screen (no
+   "min-" width, not print). External style sheets are not loaded. */
+
+/* The attributes that matter here, as pointers into the tag text (values not decoded). */
+typedef struct { const char *klass, *id, *style, *role, *aria; u32 klass_len, id_len, style_len, role_len, aria_len, hidden; } Attrs;
+
+static void scan_attributes(const char *t, Attrs *a) {
+    memset(a, 0, sizeof(*a));
+    const char *p = t;
+    while (*p && *p != ' ' && *p != '\t' && *p != '\n' && *p != '\r') p++;  /* the tag name */
+    for (;;) {
+        while (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r' || *p == '/') p++;
+        if (!*p) return;
+        const char *name = p;
+        while (*p && *p != '=' && *p != ' ' && *p != '\t' && *p != '\n' && *p != '\r' && *p != '/') p++;
+        u32 name_len = (u32)(p-name);
+        const char *value = 0;
+        u32 value_len = 0;
+        while (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r') p++;
+        if (*p == '=') {
+            p++;
+            while (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r') p++;
+            char end = (*p == '"' || *p == '\'') ? *p++ : 0;
+            value = p;
+            while (*p && (end ? *p != end : *p != ' ' && *p != '\t' && *p != '\n' && *p != '\r')) p++;
+            value_len = (u32)(p-value);
+            if (end && *p) p++;
+        }
+        #define ATTR_IS(s) (name_len == sizeof(s)-1 && starts(name, s))
+        if (ATTR_IS("class")) { a->klass = value; a->klass_len = value_len; }
+        else if (ATTR_IS("id")) { a->id = value; a->id_len = value_len; }
+        else if (ATTR_IS("style")) { a->style = value; a->style_len = value_len; }
+        else if (ATTR_IS("role")) { a->role = value; a->role_len = value_len; }
+        else if (ATTR_IS("aria-hidden")) { a->aria = value; a->aria_len = value_len; }
+        else if (ATTR_IS("hidden")) a->hidden = 1;
+        #undef ATTR_IS
+    }
+}
+
+static u32 fnv(u32 h, const char *s, u32 n) { for (u32 i = 0; i < n; i++) h = (h ^ (u8)s[i])*16777619u; return h; }
+static u32 css_key(char kind, const char *s, u32 n) { return fnv(fnv(2166136261u, &kind, 1), s, n) | 1; }  /* never 0 */
+
+/* Simple selectors hidden (or shown again) by the page's style rules: an open-addressed table. */
+#define CSS_SLOTS 512
+#define CSS_MAX 400
+typedef struct { u32 key, tag; u32 hide; } CssRule;  /* tag: 0, or the key of the tag it is limited to */
+static CssRule css_rules[CSS_SLOTS];
+static u32 css_count;
+
+static void css_set(u32 key, u32 tag, u32 hide) {
+    u32 i = key % CSS_SLOTS;
+    for (; css_rules[i].key; i = (i+1) % CSS_SLOTS)
+        if (css_rules[i].key == key && css_rules[i].tag == tag) { css_rules[i].hide = hide; return; }
+    if (!hide || css_count >= CSS_MAX) return;  /* "shown" needs no entry of its own */
+    css_rules[i].key = key; css_rules[i].tag = tag; css_rules[i].hide = 1;
+    css_count++;
+}
+
+static int css_hides(u32 key, u32 tag) {
+    for (u32 i = key % CSS_SLOTS; css_rules[i].key; i = (i+1) % CSS_SLOTS)
+        if (css_rules[i].key == key && (!css_rules[i].tag || css_rules[i].tag == tag) && css_rules[i].hide) return 1;
+    return 0;
+}
+
+/* Declarations, lower case without spaces: 1 hides, 0 shows, -1 says nothing about it. */
+static int declarations_hide(const char *d) {
+    int result = -1;
+    for (const char *p = d; *p; p++) {
+        if (p != d && p[-1] != ';' && p[-1] != '{') continue;
+        if (starts(p, "display:")) result = starts(p+8, "none") ? 1 : 0;
+        else if (starts(p, "visibility:") && result != 1) result = starts(p+11, "hidden") || starts(p+11, "collapse") ? 1 : 0;
+    }
+    return result;
+}
+
+static int css_name_char(char c) { return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_'; }
+
+/* One selector of a rule: "tag", ".class", "#id", "tag.class" or "tag#id"; others are ignored. */
+static void css_selector(const char *s, u32 n, u32 hide) {
+    while (n && (*s == ' ' || *s == '\n' || *s == '\t' || *s == '\r')) { s++; n--; }
+    while (n && (s[n-1] == ' ' || s[n-1] == '\n' || s[n-1] == '\t' || s[n-1] == '\r')) n--;
+    u32 t = 0;
+    while (t < n && css_name_char(s[t])) t++;
+    u32 tag = 0;
+    if (t) {
+        char lower[16];
+        if (t >= sizeof(lower)) return;
+        for (u32 i = 0; i < t; i++) lower[i] = (char)(s[i] >= 'A' && s[i] <= 'Z' ? s[i]+32 : s[i]);
+        lower[t] = 0;
+        if (tag_is(lower, "html") || tag_is(lower, "body") || tag_is(lower, "head") || tag_is(lower, "main")) return;
+        tag = css_key('<', lower, t);
+    }
+    if (t == n) { if (tag) css_set(tag, 0, hide); return; }
+    char kind = s[t];
+    if (kind != '.' && kind != '#') return;
+    u32 start = t+1, end = start;
+    while (end < n && css_name_char(s[end])) end++;
+    if (end != n || end == start) return;
+    css_set(css_key(kind, s+start, end-start), tag, hide);
+}
+
+/* <style> contents, a character at a time. */
+static u32 css_on, css_in_rule, css_skip, css_media, css_comment, css_prev;
+static char css_sel[256], css_decl[512];
+static u32 css_sel_len, css_decl_len, css_sel_bad;
+
+static void css_reset(void) {
+    css_in_rule = css_skip = css_media = css_comment = css_prev = 0;
+    css_sel_len = css_decl_len = css_sel_bad = 0;
+}
+
+static void css_rule_done(void) {
+    css_decl[css_decl_len] = 0;
+    int hide = declarations_hide(css_decl);
+    if (hide < 0 || css_sel_bad) return;
+    u32 from = 0;
+    for (u32 i = 0; i <= css_sel_len; i++)
+        if (i == css_sel_len || css_sel[i] == ',') { css_selector(css_sel+from, i-from, (u32)hide); from = i+1; }
+}
+
+static int has(const char *s, u32 n, const char *what) {
+    u32 w = (u32)strlen(what);
+    for (u32 i = 0; i+w <= n; i++) if (starts(s+i, what)) return 1;
+    return 0;
+}
+
+static void css_char(u32 c) {
+    if (css_comment) { if (css_prev == '*' && c == '/') { css_comment = 0; c = 0; } css_prev = c; return; }
+    if (c == '*' && css_prev == '/') {  /* a comment: the '/' went into a buffer */
+        css_comment = 1; css_prev = 0;
+        if (css_in_rule) { if (css_decl_len) css_decl_len--; } else if (css_sel_len) css_sel_len--;
+        return;
+    }
+    css_prev = c;
+    if (css_skip) {
+        if (c == '{') css_skip++;
+        else if (c == '}') css_skip--;
+        return;
+    }
+    if (c == '{') {
+        if (css_in_rule) { css_skip = 1; return; }  /* nested CSS: skipped */
+        if (css_sel_len && css_sel[0] == '@') {
+            /* @media for a small screen and @supports / @layer: their rules count; other at-rules are skipped */
+            int media = starts(css_sel, "@media");
+            if ((media && !has(css_sel, css_sel_len, "min-") && !has(css_sel, css_sel_len, "print") &&
+                 !has(css_sel, css_sel_len, "speech")) || starts(css_sel, "@supports") || starts(css_sel, "@layer"))
+                css_media++;
+            else css_skip = 1;
+            css_sel_len = 0; css_sel_bad = 0;
+            return;
+        }
+        css_in_rule = 1; css_decl_len = 0;
+        return;
+    }
+    if (c == '}') {
+        if (css_in_rule) { css_rule_done(); css_in_rule = 0; }
+        else if (css_media) css_media--;
+        css_sel_len = 0; css_sel_bad = 0;
+        return;
+    }
+    if (css_in_rule) {
+        if (c != ' ' && c != '\n' && c != '\t' && c != '\r' && css_decl_len+1 < sizeof(css_decl))
+            css_decl[css_decl_len++] = (char)(c >= 'A' && c <= 'Z' ? c+32 : c);
+        return;
+    }
+    if (c == ';') { css_sel_len = 0; css_sel_bad = 0; return; }  /* @import, @charset */
+    if (!css_sel_len && (c == ' ' || c == '\n' || c == '\t' || c == '\r')) return;  /* leading spaces */
+    if (css_sel_len+1 < sizeof(css_sel) && c < 0x80) css_sel[css_sel_len++] = (char)c;
+    else css_sel_bad = 1;
+}
+
+static int inline_style_hides(const char *s, u32 n) {
+    char d[256];
+    u32 k = 0;
+    for (u32 i = 0; i < n && k+1 < sizeof(d); i++)
+        if (s[i] != ' ' && s[i] != '\n' && s[i] != '\t' && s[i] != '\r') d[k++] = (char)(s[i] >= 'A' && s[i] <= 'Z' ? s[i]+32 : s[i]);
+    d[k] = 0;
+    return declarations_hide(d) == 1;
+}
+
+/* Reader mode (key 7): navigation, side bars, page headers and footers are skipped. */
+static u32 reader_mode, article_depth;
+
+static int element_hidden(const char *name) {
+    if (tag_is(name, "html") || tag_is(name, "body") || tag_is(name, "head") || tag_is(name, "main")) return 0;
+    Attrs a;
+    scan_attributes(tag, &a);
+    if (a.hidden) return 1;
+    if (a.aria && a.aria_len == 4 && starts(a.aria, "true")) return 1;
+    if (a.style && inline_style_hides(a.style, a.style_len)) return 1;
+    if (css_count) {
+        u32 tag_key = css_key('<', name, (u32)strlen(name));
+        if (css_hides(tag_key, 0)) return 1;
+        if (a.id && css_hides(css_key('#', a.id, a.id_len), tag_key)) return 1;
+        for (u32 i = 0; i < a.klass_len;) {
+            while (i < a.klass_len && (a.klass[i] == ' ' || a.klass[i] == '\t' || a.klass[i] == '\n')) i++;
+            u32 start = i;
+            while (i < a.klass_len && a.klass[i] != ' ' && a.klass[i] != '\t' && a.klass[i] != '\n') i++;
+            if (i > start && css_hides(css_key('.', a.klass+start, i-start), tag_key)) return 1;
+        }
+    }
+    if (reader_mode) {
+        if (tag_is(name, "nav") || tag_is(name, "aside")) return 1;
+        if ((tag_is(name, "header") || tag_is(name, "footer")) && !article_depth) return 1;
+        if (a.role && (has(a.role, a.role_len, "navigation") || has(a.role, a.role_len, "banner") ||
+                       has(a.role, a.role_len, "contentinfo") || has(a.role, a.role_len, "complementary"))) return 1;
+    }
+    return 0;
+}
+
+static int void_element(const char *name) {
+    static const char *const names[] = {"area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta",
+                                        "param", "source", "track", "wbr"};
+    for (u32 i = 0; i < sizeof(names)/sizeof(names[0]); i++) if (tag_is(name, names[i])) return 1;
+    return 0;
+}
+
+/* Inside a skipped element: the names of the elements open in it (the first is
+   the skipped one). A closing tag for an element opened outside ends it too:
+   unclosed tags inside cannot swallow the rest of the page. */
+#define HIDE_DEPTH 32
+static char hide_stack[HIDE_DEPTH][16];
+
+/* A form field in a skipped element is still sent with its form, as browsers do. */
+static void hidden_input(void) {
+    char type[24], fname[96], value[600];
+    if (!attribute(tag, "name", fname, sizeof(fname)) || !fname[0]) return;
+    if (!attribute(tag, "type", type, sizeof(type))) copy(type, "text", sizeof(type));
+    if (starts(type, "submit") || starts(type, "image") || starts(type, "button") || starts(type, "reset") || starts(type, "file")) return;
+    if ((starts(type, "checkbox") || starts(type, "radio")) && !flag(tag, "checked")) return;
+    if (!attribute(tag, "value", value, sizeof(value))) copy(value, starts(type, "checkbox") || starts(type, "radio") ? "on" : "", sizeof(value));
+    add_field(T_HIDDEN, fname, value, 0);
+}
+
+/* A tag met while skipping; returns 0 when it ends the skipping and must be handled as usual. */
+static int skipped_tag(const char *name, int closing) {
+    if (!closing) {
+        if (tag_is(name, "input")) { hidden_input(); return 1; }
+        if (void_element(name)) return 1;
+        /* Elements whose end tag may be left out: a new one closes the open one. */
+        if (tag_is(name, "li") || tag_is(name, "p") || tag_is(name, "dt") || tag_is(name, "dd") || tag_is(name, "tr") ||
+            tag_is(name, "td") || tag_is(name, "th") || tag_is(name, "option")) {
+            for (u32 i = hide_top; i-- > 0;)
+                if (tag_is(hide_stack[i], name)) { hide_top = i; break; }
+            if (!hide_top) return 0;  /* the skipped element itself ended: this one is new */
+        }
+        if (hide_top < HIDE_DEPTH) copy(hide_stack[hide_top++], name, sizeof(hide_stack[0]));
+        return 1;
+    }
+    for (u32 i = hide_top; i-- > 0;)
+        if (tag_is(hide_stack[i], name)) { hide_top = i; return 1; }
+    hide_top = 0;
+    return 0;
+}
+
+/* ---------- links and redirects made by scripts ----------
+   No JavaScript runs. Only the common literal forms are recognised:
+   location.href = "...", location = "...", location.replace("..."),
+   location.assign("..."), window.open("..."); a string followed by "+" (built
+   at run time) does not count. */
+static int js_url(const char *code, u32 n, char *out, u32 capacity) {
+    for (u32 i = 0; i < n; i++) {
+        const char *p = code+i, *end = code+n;
+        if ((u32)(end-p) >= 8 && !memcmp(p, "location", 8)) {
+            p += 8;
+            if (end-p >= 5 && !memcmp(p, ".href", 5)) p += 5;
+            while (p < end && *p == ' ') p++;
+            if (p < end && *p == '=' && (p+1 >= end || p[1] != '=')) p++;
+            else if (end-p >= 9 && !memcmp(p, ".replace(", 9)) p += 9;
+            else if (end-p >= 8 && !memcmp(p, ".assign(", 8)) p += 8;
+            else continue;
+        } else if ((u32)(end-p) >= 12 && !memcmp(p, "window.open(", 12)) p += 12;
+        else continue;
+        while (p < end && *p == ' ') p++;
+        if (p >= end || (*p != '"' && *p != '\'')) continue;
+        char q = *p++;
+        u32 k = 0;
+        while (p < end && *p != q && k+1 < capacity) {
+            if (*p == '\\' && p+1 < end) p++;  /* "\/" in JSON-style strings */
+            out[k++] = *p++;
+        }
+        if (p >= end || *p != q) continue;
+        p++;
+        while (p < end && *p == ' ') p++;
+        if (p < end && *p == '+') continue;
+        out[k] = 0;
+        if (k && !starts(out, "javascript:")) return 1;
+    }
+    return 0;
+}
+
+static char js_redirect[600];   /* a script's literal redirect, followed when the page has (almost) no text */
+static char script_text[2048];  /* a short inline script, for js_url */
+static u32 script_len, script_long;
+
+/* A link around the text that follows, up to </a> (or </button>). */
+static void add_link(const char *href) {
+    u32 len = (u32)strlen(href);
+    if (link_count >= LINK_MAX || href_len+len+1 > HREF_MAX) return;
+    memcpy(hrefs+href_len, href, len+1);
+    links[link_count].href = href_len;
+    links[link_count].line = line_count ? line_count-1 : 0;
+    links[link_count].field = 0;
+    href_len += len+1;
+    style_link = ++link_count;
+    style_color = 1;
+}
+
 static int form_name(const char *name) {
     return tag_is(name, "form") || tag_is(name, "input") || tag_is(name, "button") || tag_is(name, "select") ||
            tag_is(name, "option") || tag_is(name, "textarea");
@@ -701,13 +1019,46 @@ static void handle_tag(void) {
         /* Index into raw_end: script, style, svg, template, -, textarea (kept as the field's text). */
         raw_kind = tag_is(name, "script") ? 1 : tag_is(name, "style") ? 2 : tag_is(name, "svg") ? 3 :
                    tag_is(name, "template") ? 4 : 6;
-        if (raw_kind == 6) {
+        if (raw_kind == 6 && !hide_top) {
             char fname[96];
             if (!attribute(tag, "name", fname, sizeof(fname))) fname[0] = 0;
             in_textarea = add_field(T_TEXTAREA, fname, "", 0);
             area_len = 0;
         }
+        if (raw_kind == 2) {  /* <style media="print"> does not apply */
+            char media[64];
+            css_on = !attribute(tag, "media", media, sizeof(media)) || (!has(media, (u32)strlen(media), "print") &&
+                                                                         !has(media, (u32)strlen(media), "min-"));
+            css_reset();
+        }
+        if (raw_kind == 1) { script_len = 0; script_long = 0; }
         return;
+    }
+    if (hide_top && skipped_tag(name, closing)) return;
+    if (tag_is(name, "article") || tag_is(name, "main")) {
+        if (!closing) article_depth++;
+        else if (article_depth) article_depth--;
+    }
+    if (!closing && element_hidden(name)) {
+        if (tag_is(name, "input")) hidden_input();
+        else if (!void_element(name)) { hide_top = 1; copy(hide_stack[0], name, sizeof(hide_stack[0])); }
+        return;
+    }
+    if (tag_is(name, "base") && !closing) {
+        char href[600];
+        if (attribute(tag, "href", href, sizeof(href)) && href[0]) resolve(current, href, base_href, sizeof(base_href));
+        return;
+    }
+    if (tag_is(name, "button")) {  /* a button that only runs location.href = "..." is a link */
+        char onclick[600], url_text[600], type[24];  /* url_text: js_url's scratch, valid when it returns 1 */
+        if (closing && style_link && !links[style_link-1].field) { flush_word(); style_link = 0; style_color = 0; return; }
+        if (!closing && attribute(tag, "onclick", onclick, sizeof(onclick)) &&
+            ((attribute(tag, "type", type, sizeof(type)) && starts(type, "button")) || !form_open) &&
+            js_url(onclick, (u32)strlen(onclick), url_text, sizeof(url_text))) {
+            flush_word();
+            add_link(url_text);
+            return;
+        }
     }
     if (form_name(name)) {
         if (tag_is(name, "form")) block(5);
@@ -764,21 +1115,17 @@ static void handle_tag(void) {
     if (tag_is(name, "td") || tag_is(name, "th")) { flush_word(); space_pending = 1; return; }
     if (tag_is(name, "a")) {
         flush_word();
-        char href[600];
+        char href[600], script[600], target[600];
         if (closing) { style_link = 0; style_color = style_font == F_HEAD ? 2 : 0; return; }
-        if (attribute(tag, "href", href, sizeof(href)) && !starts(href, "javascript:") && !starts(href, "mailto:") &&
-            !starts(href, "tel:") && href[0] != '#' && link_count < LINK_MAX) {
-            u32 len = (u32)strlen(href);
-            if (href_len+len+1 <= HREF_MAX) {
-                memcpy(hrefs+href_len, href, len+1);
-                links[link_count].href = href_len;
-                links[link_count].line = line_count ? line_count-1 : 0;
-                links[link_count].field = 0;
-                href_len += len+1;
-                style_link = ++link_count;
-                style_color = 1;
-            }
+        if (!attribute(tag, "href", href, sizeof(href))) href[0] = 0;
+        /* href="javascript:location.href='...'", or no href / href="#" with onclick="location.href='...'" */
+        if (starts(href, "javascript:")) {
+            if (js_url(href, (u32)strlen(href), target, sizeof(target))) copy(href, target, sizeof(href));
+            else href[0] = 0;
         }
+        if ((!href[0] || href[0] == '#') && attribute(tag, "onclick", script, sizeof(script)) &&
+            js_url(script, (u32)strlen(script), target, sizeof(target))) copy(href, target, sizeof(href));
+        if (href[0] && !starts(href, "mailto:") && !starts(href, "tel:") && href[0] != '#') add_link(href);
         return;
     }
     if (tag_is(name, "img") && !closing) {
@@ -865,6 +1212,11 @@ static void html_char(u32 c) {
     case H_RAW: {
         const char *end = raw_end[raw_kind];
         if (raw_kind == 6 && in_textarea) put_utf8(area, &area_len, sizeof(area), c);
+        else if (raw_kind == 2 && css_on) css_char(c);
+        else if (raw_kind == 1) {
+            if (script_len+1 < sizeof(script_text) && c < 0x80) script_text[script_len++] = (char)c;
+            else script_long = 1;
+        }
         u32 len = (u32)strlen(end);
         char lower = (char)(c >= 'A' && c <= 'Z' ? c+32 : c);
         if (lower == end[tag_len]) {
@@ -872,6 +1224,9 @@ static void html_char(u32 c) {
             if (tag_len == len) {
                 html_state = H_TAG; tag_len = 0; quote = 0; tag[0] = 0;
                 if (raw_kind == 6 && in_textarea) textarea_done();
+                /* a short inline script that only sends the browser elsewhere (see finish) */
+                if (raw_kind == 1 && !script_long && !js_redirect[0] &&
+                    !js_url(script_text, script_len, js_redirect, sizeof(js_redirect))) js_redirect[0] = 0;
             }
         }
         else tag_len = lower == '<' ? 1 : 0;
@@ -1216,6 +1571,9 @@ static void http_reset(void) {
     location[0] = 0; content_type[0] = 0; unsupported = 0; refresh[0] = 0; keep_alive = 0;
     encoding = 0; gz_len = 0; gz_overflow = 0;
     html_state = H_TEXT; in_title = 0; list_depth = 0; charset_1251 = 0; utf8_need = 0; plain = 0;
+    hide_top = 0; article_depth = 0; css_on = 0; css_reset();
+    if (css_count) { memset(css_rules, 0, sizeof(css_rules)); css_count = 0; }
+    js_redirect[0] = 0; base_href[0] = 0;
 }
 
 static int header_is(const char *line, const char *name) { return starts(line, name) && line[strlen(name)] == ':'; }
@@ -1670,7 +2028,7 @@ static u32 scroll, selected, editing;
 
 static const char start_page[] =
     "<title>Браузер GO1</title><h1>Браузер GO1</h1>"
-    "<p>Левая экранная — адрес или поиск, правая — назад. Вверх/вниз — ссылки, влево/вправо — страницы. * — обновить, 0 — в закладки, # — сюда.</p>"
+    "<p>Левая экранная — адрес или поиск, правая — назад. Вверх/вниз — ссылки, влево/вправо — страницы. * — обновить, 0 — в закладки, 7 — режим чтения, # — сюда.</p>"
     "<ul><li><a href=\"https://lite.duckduckgo.com/lite/\">DuckDuckGo Lite</a> — поиск"
     "<li><a href=\"https://ru.m.wikipedia.org/\">Википедия</a>"
     "<li><a href=\"https://text.npr.org/\">NPR Text</a>"
@@ -1910,19 +2268,22 @@ static void finish(const char *error) {
     }
     reused = 0;
     net_step = N_DONE;
-    if (!error && refresh[0] && redirects < 6 && status_code < 300) copy(location, refresh, sizeof(location));
-    if (!error && ((status_code >= 300 && status_code < 400) || refresh[0]) && location[0] && redirects < 6) {
-        static char next[URL_MAX];
-        resolve(current, location, next, sizeof(next));
-        redirects++;
-        load(next, 0);
-        return;
-    }
+    /* A compressed page is parsed only now: its <meta refresh> and scripts are known after this. */
     if (encoding && gz_len && !unsupported) {
         inflate_body();
         if (gz_overflow) truncated = 1;
     }
     flush_word();
+    /* A page with (almost) no text whose script sends the browser on: as a refresh. */
+    if (!error && !refresh[0] && js_redirect[0] && status_code < 300 && text_len < 200) copy(refresh, js_redirect, sizeof(refresh));
+    if (!error && refresh[0] && redirects < 6 && status_code < 300) copy(location, refresh, sizeof(location));
+    if (!error && ((status_code >= 300 && status_code < 400) || refresh[0]) && location[0] && redirects < 6) {
+        static char next[URL_MAX];
+        resolve(link_base(), location, next, sizeof(next));
+        redirects++;
+        load(next, 0);
+        return;
+    }
     if (error) {
         if (error != CUSTOM_STATUS) set_status(error);
         if (!text_len) {
@@ -1993,10 +2354,11 @@ static void load(const char *address_text, int remember) {
 
 static const u32 palette[4] = {C_TEXT, C_LINK, C_HEAD, C_GRAY};
 
-static void draw_label(int y, const char *utf8, int align_right) {
+static void draw_label(int y, const char *utf8, int align) {  /* align: 0 left, 1 right, 2 centre */
     u16 label[32];
     u32 n = widen_utf8(label, utf8, 32);
-    int x = align_right ? W-MARGIN-(int)text_width(F_SMALL, label, n) : MARGIN;
+    int width = (int)text_width(F_SMALL, label, n);
+    int x = align == 1 ? W-MARGIN-width : align == 2 ? (W-width)/2 : MARGIN;
     draw_chars(F_SMALL, x, y, label, n, C_BAR_TEXT, 0, H);
 }
 
@@ -2076,6 +2438,7 @@ static void draw_page(void) {
     u16 address_wide[64];
     if (!top) { ascii(address_wide, current, 64); top = address_wide; }
     draw_bars("Адрес", history_count ? "Назад" : "Выход", top);
+    if (reader_mode) draw_label(BOTTOM+2, "чтение", 2);
 }
 
 /* ---------- address editor ---------- */
@@ -2272,7 +2635,7 @@ static void submit(u32 button) {
     }
     const Form *form = &forms[b->form-1];
     static char target[URL_MAX];
-    resolve(current, pooled(form->action), target, sizeof(target));
+    resolve(pooled(form->action)[0] ? link_base() : current, pooled(form->action), target, sizeof(target));  /* no action: this page */
     if (form->post) {
         copy(post_body, query, sizeof(post_body));
         post_len = (u32)strlen(post_body);
@@ -2368,7 +2731,7 @@ static int page_key(u32 kind, u32 code) {
         if (links[selected-1].field) field_key(links[selected-1].field);
         else {
             static char next[URL_MAX];
-            resolve(current, hrefs+links[selected-1].href, next, sizeof(next));
+            resolve(link_base(), hrefs+links[selected-1].href, next, sizeof(next));
             load(next, 1);
         }
     } else if (code == GO1_SOFT_LEFT) open_editor();
@@ -2386,6 +2749,15 @@ static int page_key(u32 kind, u32 code) {
         load(again, 0);
     } else if (code == GO1_HASH) load("about:start", 1);
     else if (code == GO1_0) marks_add();
+    else if (code == GO1_7) {  /* reader mode: the page is loaded again without navigation and side bars */
+        reader_mode = !reader_mode;
+        if (!starts(current, "about:")) {
+            static char again[URL_MAX];
+            copy(again, current, sizeof(again));
+            redirects = 0;
+            load(again, 0);
+        }
+    }
     return 1;
 }
 

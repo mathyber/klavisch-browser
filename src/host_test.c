@@ -11,7 +11,8 @@
      status          print the status line
      sigs            certificate signatures verified and found remembered
      net             TCP connections made, requests on a kept-open one, retries,
-                     TLS handshakes full and resumed, tickets received */
+                     TLS handshakes full and resumed, tickets received
+     parse FILE N    only the HTML parser, N times over a saved page: time per pass */
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include <stdio.h>
@@ -203,6 +204,28 @@ int main(int argc, char **argv) {
                 if (cookies[k].used) printf("%s=%s domain=%s path=%s%s\n", cookies[k].name, cookies[k].value, cookies[k].domain,
                                             cookies[k].path, cookies[k].host_only ? " host" : "");
         } else if (!strcmp(c, "status")) { print_utf8(status, wlen(status)); putchar('\n'); }
+        else if (!strcmp(c, "parse") && i+2 < argc) {
+            /* parse FILE N: the HTML parser alone, N times over a saved page; prints the time per pass */
+            FILE *f = fopen(argv[++i], "rb");
+            int times = atoi(argv[++i]);
+            if (!f || times < 1) { printf("cannot parse\n"); if (f) fclose(f); }
+            else {
+                static unsigned char data[4 << 20];
+                size_t size = fread(data, 1, sizeof(data), f);
+                fclose(f);
+                LARGE_INTEGER start, end, frequency;
+                QueryPerformanceFrequency(&frequency);
+                QueryPerformanceCounter(&start);
+                for (int k = 0; k < times; k++) {
+                    page_reset(); http_reset();
+                    for (size_t b = 0; b < size && !truncated; b++) body_byte(data[b]);
+                    flush_word(); close_line();
+                }
+                QueryPerformanceCounter(&end);
+                printf("%.2f ms per pass, %u lines, %u links\n",
+                       (double)(end.QuadPart-start.QuadPart)*1000.0/(double)frequency.QuadPart/times, line_count, link_count);
+            }
+        }
         printf("--\n");
         fflush(stdout);
     }

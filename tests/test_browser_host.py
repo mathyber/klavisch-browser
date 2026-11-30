@@ -31,6 +31,47 @@ FORM = '''<html><head><title>Form</title></head><body>
 
 LONG = ''.join(f'<p>Line {i}: ' + 'word ' * (i % 17) + '</p>' for i in range(600))
 
+HIDING = '''<html><head><base href="/sub/"><style>
+.ad{display:none} #cookie{ display : none !important } aside.x{display:none}
+@media (min-width:768px){.mobile{display:none}}
+@media (max-width:600px){.desktop{display:none}}
+@media print{.printed{display:none}}
+.shown{display:none} .shown{display:block}
+/* .commented{display:none} */
+.a .nested{display:none}
+@font-face{font-family:x;src:url(x)}
+body{display:none}
+</style><style media="print">.screen{display:none}</style></head><body>
+<p>visible one</p>
+<div hidden>hidden attr <p>inner <a href="/x">bad link</a></div>
+<div class="b ad">ad text</div>
+<div id="cookie">cookie text</div>
+<div class="mobile">mobile ok</div>
+<div class="desktop">desktop text</div>
+<div class="printed">printed ok</div>
+<div class="screen">screen ok</div>
+<div class="shown">shown ok</div>
+<div class="commented">commented ok</div>
+<span aria-hidden="true">icon</span>
+<p style="display: none">inline hidden</p>
+<ul><li>item one<li hidden>item hidden<li>item three</ul>
+<div class="nested">nested ok</div>
+<section><div style="display:none"><p>unclosed para</section>
+<p>after unclosed</p>
+<a href="page">relative</a>
+<a href="javascript:location.href='/js-target'">js link</a>
+<a href="#" onclick="window.location.href = '/onclick-target'; return false;">onclick link</a>
+<button type="button" onclick="location.href='/button-target'">button link</button>
+<a href="javascript:void(0)">dead link</a>
+<form action="/echo"><div style="display:none"><input name="trap" value="t"></div><input name="q" value="v"><input type=submit value=Go></form>
+<nav>nav text</nav><article><header>article head</header>body text</article><footer>page foot</footer>
+</body></html>'''
+
+JS_REDIRECT = '<html><head><script>window.location.replace("/echo/js");</script></head><body>Redirecting...</body></html>'
+JS_NO_REDIRECT = ('<html><body><p>' + 'A page with plenty of its own text. '*10 + '</p>'
+                  '<script>if (old) location.href = "/echo/no";</script></body></html>')
+GZ_REFRESH = b'<meta http-equiv="refresh" content="0; url=/echo/gz">'
+
 
 class Handler(BaseHTTPRequestHandler):
     protocol_version = 'HTTP/1.1'  # keep-alive, as most servers
@@ -85,6 +126,14 @@ class Handler(BaseHTTPRequestHandler):
             for part in (b'<p>chunk one ', b'chunk two</p>'):
                 self.wfile.write(b'%x\r\n%s\r\n' % (len(part), part))
             self.wfile.write(b'0\r\n\r\n')
+        elif path == '/hiding':
+            self.reply(HIDING.encode())
+        elif path == '/js-redirect':
+            self.reply(JS_REDIRECT.encode())
+        elif path == '/js-no-redirect':
+            self.reply(JS_NO_REDIRECT.encode())
+        elif path == '/gz-refresh':
+            self.reply(gzip.compress(GZ_REFRESH), [('Content-Encoding', 'gzip')])
         elif path == '/huge-headers':  # like Wikipedia: two Content-Security-Policy lines of 6 KB and more
             self.reply(b'<p>after huge headers</p>', [('Content-Security-Policy', 'x'*7000),
                                                       ('Content-Security-Policy-Report-Only', 'y'*7000),
@@ -242,6 +291,43 @@ class BrowserHostTests(unittest.TestCase):
         self.assertIn('late=1', out[3])  # a header after the long ones still counts
         self.assertIn('after early hints', out[5])
         self.assertIn('connections 1 reused 1', out[6])
+
+    def test_hidden_elements_and_style_rules(self):
+        page = ' '.join(self.run_browser('load', self.base+'/hiding', 'page')[1].split())
+        for shown in ('visible one', 'mobile ok', 'printed ok', 'screen ok', 'shown ok', 'commented ok', 'item one',
+                      'item three', 'nested ok', 'after unclosed', 'nav text', 'article head', 'page foot'):
+            self.assertIn(shown, page)
+        for hidden in ('hidden attr', 'inner', 'bad link', 'ad text', 'cookie text', 'desktop text', 'icon',
+                       'inline hidden', 'item hidden', 'unclosed para', 'dead link]'):
+            self.assertNotIn(hidden, page)
+        squeezed = ''.join(page.split())
+        self.assertIn('[1]relative[2]jslink[3]onclicklink[4]buttonlinkdeadlink{5:v}[6][Go]', squeezed)
+
+    def test_base_script_links_and_hidden_form_fields(self):
+        out = self.run_browser('load', self.base+'/hiding', 'ok', '1', 'request', 'load', self.base+'/hiding', 'ok', '2',
+                               'request', 'load', self.base+'/hiding', 'ok', '3', 'request', 'load', self.base+'/hiding',
+                               'ok', '4', 'request', 'load', self.base+'/hiding', 'ok', '6', 'request')
+        self.assertIn('GET /sub/page HTTP/1.1', out[2])  # <base href="/sub/">
+        self.assertIn('GET /js-target HTTP/1.1', out[5])
+        self.assertIn('GET /onclick-target HTTP/1.1', out[8])
+        self.assertIn('GET /button-target HTTP/1.1', out[11])
+        self.assertIn('GET /echo?trap=t&q=v HTTP/1.1', out[14])  # a field in a hidden block is still sent
+
+    def test_reader_mode_skips_navigation(self):
+        out = self.run_browser('load', self.base+'/hiding', 'keys', '7', 'page', 'keys', '7', 'page')
+        page = ' '.join(out[2].split())
+        self.assertIn('article head', page)  # the header of an article stays
+        self.assertIn('body text', page)
+        self.assertNotIn('nav text', page)
+        self.assertNotIn('page foot', page)
+        self.assertIn('nav text', ' '.join(out[4].split()))  # off again
+
+    def test_script_redirect_only_on_an_empty_page_and_gzip_refresh(self):
+        out = self.run_browser('load', self.base+'/js-redirect', 'request', 'load', self.base+'/js-no-redirect', 'request',
+                               'load', self.base+'/gz-refresh', 'request')
+        self.assertIn('GET /echo/js HTTP/1.1', out[1])
+        self.assertIn('GET /js-no-redirect HTTP/1.1', out[3])
+        self.assertIn('GET /echo/gz HTTP/1.1', out[5])  # <meta refresh> in a compressed page
 
 
 if __name__ == '__main__':
